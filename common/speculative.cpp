@@ -1524,10 +1524,12 @@ public:
             // the block attention is non-causal: a draft with a markov context decodes the full trained block, then reads n_max of it
             const int32_t n_draft = params.n_max;
             const int32_t n_block_tokens = has_markov_context ? block_size : n_draft + (sample_from_anchor ? 0 : 1);
+            // only the rows read below are outputs: the graph then skips the Markov steps past them
+            const int32_t n_block_outputs = has_markov_context ? std::min(n_block_tokens, n_draft + (sample_from_anchor ? 0 : 1)) : n_block_tokens;
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
             for (int32_t i = 0; i < n_block_tokens; ++i) {
-                const int32_t idx = batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, true);
+                const int32_t idx = batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, i < n_block_outputs);
                 if (state) {
                     // reserved up front, so the views of the earlier tokens stay valid
                     GGML_ASSERT(block_state.size() + n_embd_dec <= block_state.capacity());
