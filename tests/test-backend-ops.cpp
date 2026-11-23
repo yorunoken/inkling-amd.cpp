@@ -4170,6 +4170,54 @@ struct test_rms_norm_back : public test_case {
 };
 
 // GGML_OP_RMS_NORM + GGML_OP_MUL + GGML_OP_ADD (+ GGML_OP_MUL)
+// x*clamp(limit/(sqrt(sum_rows(x*x))*1 + 1e-6), 0, 1): Inkling 2's row L2-norm clip (Vulkan fuses it)
+struct test_row_norm_clip : public test_case {
+    const std::array<int64_t, 4> ne;
+    const float threshold;
+    const bool view; // x is a strided view (q / k heads of a fused projection)
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "ROW_NORM_CLIP";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR3(ne, threshold, view);
+    }
+
+    test_row_norm_clip(std::array<int64_t, 4> ne = {128, 24, 1, 1}, float threshold = 6.0f, bool view = false)
+        : ne(ne), threshold(threshold), view(view) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x;
+        if (view) {
+            ggml_tensor * big = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, ne[0]*3, ne[1], ne[2], ne[3]);
+            ggml_set_param(big);
+            ggml_set_name(big, "big");
+            x = ggml_view_4d(ctx, big, ne[0], ne[1], ne[2], ne[3], big->nb[1], big->nb[2], big->nb[3], ne[0]*sizeof(float));
+        } else {
+            x = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+            ggml_set_param(x);
+        }
+        ggml_set_name(x, "x");
+
+        ggml_tensor * limit = ggml_fill(ctx, ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, ne[1], ne[2], ne[3]), threshold);
+        ggml_tensor * norm  = ggml_sqrt(ctx, ggml_sum_rows(ctx, ggml_sqr(ctx, x)));
+        norm = ggml_scale_bias(ctx, norm, 1.0f, 1e-6f);
+        ggml_tensor * out = ggml_mul(ctx, x, ggml_clamp(ctx, ggml_div(ctx, limit, norm), 0.0f, 1.0f));
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, -1.f, 1.f);
+        }
+    }
+};
+
 struct test_rms_norm_mul_add : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;
@@ -12849,6 +12897,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_rms_norm    (GGML_TYPE_F32, {4, 1, 1, 65536}, false, 1e-6f, false));
     test_cases.emplace_back(new test_l2_norm     (GGML_TYPE_F32, {4, 1, 65536, 1}, 1e-12f, false, false));
     test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, {4, 1, 65536, 1}, 1e-6f, false, false));
+    test_cases.emplace_back(new test_row_norm_clip({128, 24, 1, 1}, 6.0f, false));
+    test_cases.emplace_back(new test_row_norm_clip({128, 8, 7, 1}, 6.0f, false));
+    test_cases.emplace_back(new test_row_norm_clip({16, 24, 5, 1}, 2.0f, false));
+    test_cases.emplace_back(new test_row_norm_clip({200, 3, 2, 2}, 7.0f, false));
+    test_cases.emplace_back(new test_row_norm_clip({128, 24, 3, 1}, 6.0f, true));
+    test_cases.emplace_back(new test_row_norm_clip({128, 8, 512, 1}, 6.0f, true));
 
     for (uint32_t n : {1, 127, 129, 511, 513, 2816, 4096, 16385}) {
         test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, {n, 3, 2, 1}));

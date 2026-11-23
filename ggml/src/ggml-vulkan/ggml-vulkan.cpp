@@ -4082,6 +4082,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_pre_gated_f32,  "dsv4_hc_pre_gated_f32",  dsv4_hc_pre_f32_len,  dsv4_hc_pre_f32_data,  "main", 3, sizeof(vk_op_dsv4_hc_pre_push_constants),  {256, 1, 1}, { 256, 1 }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_post_f32,       "dsv4_hc_post_f32",       dsv4_hc_post_f32_len, dsv4_hc_post_f32_data, "main", 5, sizeof(vk_op_dsv4_hc_post_push_constants), {256, 1, 1}, { 256, 1 }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_post_nocomb_f32,"dsv4_hc_post_nocomb_f32",dsv4_hc_post_f32_len, dsv4_hc_post_f32_data, "main", 5, sizeof(vk_op_dsv4_hc_post_push_constants), {256, 1, 1}, { 256, 0 }, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_row_norm_clip_f32, "row_norm_clip_f32", row_norm_clip_f32_len, row_norm_clip_f32_data, "main", 3, sizeof(vk_op_row_norm_clip_push_constants), {1, 1, 1}, { 64 }, 1);
 
     const uint32_t top_k_mask_wg = std::min({256u, device->properties.limits.maxComputeWorkGroupInvocations, device->properties.limits.maxComputeWorkGroupSize[0]});
     ggml_vk_create_pipeline(device, device->pipeline_top_k_mask_f16, "top_k_mask_f16", top_k_mask_f16_len, top_k_mask_f16_data, "main", 6, sizeof(vk_op_top_k_mask_push_constants), {1, 1, 1}, {top_k_mask_wg}, 1);
@@ -8157,6 +8158,36 @@ void ggml_vk_dsv4_hc_post(ggml_backend_vk_context * ctx, vk_context& subctx, con
     init_pushconst_tensor_offsets(ctx, pc, x, residual, p_src, comb, dst);
 
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, r_buf, p_buf, c_buf, d_buf }, pc, { n_embd, n_tokens, 1 });
+}
+
+// the fused ROW_NORM_CLIP: nodes[i] is the SQR, nodes[i + 6] the MUL that is written
+static void ggml_vk_row_norm_clip(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_cgraph * cgraph, int node_idx) {
+    const ggml_tensor * x     = cgraph->nodes[node_idx]->src[0];
+    const ggml_tensor * scale = cgraph->nodes[node_idx + 3];
+    const ggml_tensor * limit = cgraph->nodes[node_idx + 4]->src[0];
+    const ggml_tensor * clamp = cgraph->nodes[node_idx + 5];
+    ggml_tensor * dst = cgraph->nodes[node_idx + 6];
+
+    vk_pipeline pipeline = ctx->device->pipeline_row_norm_clip_f32;
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    const vk_subbuffer x_buf = ggml_vk_tensor_subbuffer(ctx, x,     true);
+    const vk_subbuffer l_buf = ggml_vk_tensor_subbuffer(ctx, limit, true);
+    const vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, dst,   true);
+
+    vk_op_row_norm_clip_push_constants pc = {
+        (uint32_t) x->ne[0],
+        ggml_vk_nb_elem(x, 1),     ggml_vk_nb_elem(x, 2),     ggml_vk_nb_elem(x, 3),
+        ggml_vk_nb_elem(limit, 1), ggml_vk_nb_elem(limit, 2), ggml_vk_nb_elem(limit, 3),
+        ggml_vk_nb_elem(dst, 1),   ggml_vk_nb_elem(dst, 2),   ggml_vk_nb_elem(dst, 3),
+        0, 0, 0,
+        ggml_get_op_params_f32(scale, 0), ggml_get_op_params_f32(scale, 1),
+        ggml_get_op_params_f32(clamp, 0), ggml_get_op_params_f32(clamp, 1),
+    };
+    init_pushconst_tensor_offsets(ctx, pc, x, limit, nullptr, nullptr, dst);
+
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, l_buf, d_buf }, pc,
+        { (uint32_t) x->ne[1], (uint32_t) x->ne[2], (uint32_t) x->ne[3] });
 }
 
 void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
@@ -13629,7 +13660,11 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_SQR:
-        ggml_vk_sqr(ctx, compute_ctx, src0, node);
+        if (ctx->fused_row_norm_clip) {
+            ggml_vk_row_norm_clip(ctx, compute_ctx, cgraph, node_idx);
+        } else {
+            ggml_vk_sqr(ctx, compute_ctx, src0, node);
+        }
 
         break;
     case GGML_OP_SQRT:
@@ -14758,6 +14793,23 @@ static bool ggml_vk_can_fuse_unary_mul_pair(const struct ggml_cgraph * cgraph, i
            ggml_vk_can_fuse_unary_mul(cgraph, node_idx, node_idx + 1);
 }
 
+static bool ggml_vk_can_fuse_row_norm_clip(const struct ggml_cgraph * cgraph, int node_idx) {
+    const ggml_tensor * sqr   = cgraph->nodes[node_idx];
+    const ggml_tensor * norm  = cgraph->nodes[node_idx + 3];
+    const ggml_tensor * limit = cgraph->nodes[node_idx + 4]->src[0];
+    const ggml_tensor * mul   = cgraph->nodes[node_idx + 6];
+    const ggml_tensor * x     = sqr->src[0];
+
+    static const bool disabled = getenv("GGML_VK_DISABLE_ROW_NORM_CLIP") != nullptr;
+
+    // f32 throughout, x's rows contiguous, the product written in x's shape, one limit per row
+    return !disabled && mul->src[0] == x &&
+           x->type == GGML_TYPE_F32 && limit->type == GGML_TYPE_F32 && mul->type == GGML_TYPE_F32 &&
+           x->nb[0] == sizeof(float) && mul->nb[0] == sizeof(float) &&
+           ggml_are_same_shape(x, mul) && ggml_are_same_shape(limit, norm) && limit->ne[0] == 1 &&
+           x->ne[1] <= 65535 && x->ne[2] <= 65535 && x->ne[3] <= 65535;
+}
+
 static bool ggml_vk_can_fuse_hc_post_gate(const struct ggml_cgraph * cgraph, int node_idx) {
     const ggml_tensor * scale_in  = cgraph->nodes[node_idx];
     const ggml_tensor * sigmoid   = cgraph->nodes[node_idx + 1];
@@ -15637,6 +15689,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_topk_moe_scale = false;
         ctx->fused_topk_qsa = false;
         ctx->fused_hc_post_gate = false;
+        ctx->fused_row_norm_clip = false;
         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
         const char *fusion_string {};
         if (!ctx->device->disable_fusion) {
@@ -15699,6 +15752,14 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->num_additional_fused_ops = hc_post_gate_pattern.size() - 1;
                 ctx->fused_hc_post_gate = true;
                 fusion_string = "HC_POST_GATE";
+                std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
+            } else if (ggml_can_fuse_subgraph(cgraph, i, row_norm_clip_pattern, { i + 6 }) &&
+                       ggml_check_edges(cgraph, i, row_norm_clip_edges) &&
+                       ggml_vk_can_fuse_row_norm_clip(cgraph, i)) {
+                ctx->num_additional_fused_ops = row_norm_clip_pattern.size() - 1;
+                ctx->fused_row_norm_clip = true;
+                fusion_string = "ROW_NORM_CLIP";
+                // a row is reduced before it is written: x must not overlap the output
                 std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
             } else if (ggml_vk_can_fuse(ctx, cgraph, i, rms_norm_mul_add_mul_pattern)) {
                 ctx->num_additional_fused_ops = 3;
@@ -15879,6 +15940,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_topk_moe_scale = false;
                 ctx->fused_topk_qsa = false;
                 ctx->fused_hc_post_gate = false;
+                ctx->fused_row_norm_clip = false;
                 ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
                 fusion_string = nullptr;
             }
@@ -16150,6 +16212,11 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             keep_pattern(hc_post_gate_pattern);
             continue;
         }
+        if (match_pattern(row_norm_clip_pattern, first_unused)) {
+            add_pattern_alloc_deps(row_norm_clip_pattern, first_unused + (int) row_norm_clip_pattern.size() - 1);
+            keep_pattern(row_norm_clip_pattern);
+            continue;
+        }
 
         // First, grab the next unused node.
         current_set.push_back(first_unused);
@@ -16190,7 +16257,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 match_pattern(rms_norm_mul_rope_view_set_rows_pattern, j) ||
                 match_pattern(rms_norm_view_set_rows_pattern, j) ||
                 match_pattern(rope_view_set_rows_pattern, j) ||
-                match_pattern(hc_post_gate_pattern, j)) {
+                match_pattern(hc_post_gate_pattern, j) ||
+                match_pattern(row_norm_clip_pattern, j)) {
                 continue;
             }
             bool ok = true;

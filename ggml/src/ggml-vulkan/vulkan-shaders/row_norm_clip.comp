@@ -1,0 +1,65 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+
+// Fused row L2-norm clip (Inkling 2's qk / relative clip), one workgroup per row:
+//
+//   norm   = sqrt(sum(x*x))*scale + bias          SQR, SUM_ROWS, SQRT, SCALE
+//   factor = clamp(limit/norm, cmin, cmax)        DIV, CLAMP
+//   dst    = x*factor                             MUL
+
+layout(constant_id = 0) const uint BLOCK_SIZE = 64;
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter
+{
+    uint ne00;
+    uint nbx1; uint nbx2; uint nbx3;   // x, in elements
+    uint nbl1; uint nbl2; uint nbl3;   // limit
+    uint nbd1; uint nbd2; uint nbd3;   // dst
+    uint x_offset;
+    uint l_offset;
+    uint d_offset;
+    float scale;
+    float bias;
+    float cmin;
+    float cmax;
+};
+
+layout(binding = 0, std430) readonly buffer X { float data_x[]; };
+layout(binding = 1, std430) readonly buffer L { float data_l[]; };
+layout(binding = 2, std430) writeonly buffer D { float data_d[]; };
+
+shared float sums[BLOCK_SIZE];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint i1  = gl_WorkGroupID.x;
+    const uint i2  = gl_WorkGroupID.y;
+    const uint i3  = gl_WorkGroupID.z;
+
+    const uint xb = x_offset + i1*nbx1 + i2*nbx2 + i3*nbx3;
+
+    float s = 0.0f;
+    for (uint i0 = tid; i0 < ne00; i0 += BLOCK_SIZE) {
+        const float v = data_x[xb + i0];
+        s += v*v;
+    }
+    sums[tid] = s;
+    barrier();
+    [[unroll]] for (uint o = BLOCK_SIZE/2; o > 0; o >>= 1) {
+        if (tid < o) {
+            sums[tid] += sums[tid + o];
+        }
+        barrier();
+    }
+
+    const float norm   = sqrt(sums[0])*scale + bias;
+    const float factor = clamp(data_l[l_offset + i1*nbl1 + i2*nbl2 + i3*nbl3]/norm, cmin, cmax);
+
+    const uint db = d_offset + i1*nbd1 + i2*nbd2 + i3*nbd3;
+    for (uint i0 = tid; i0 < ne00; i0 += BLOCK_SIZE) {
+        data_d[db + i0] = data_x[xb + i0]*factor;
+    }
+}

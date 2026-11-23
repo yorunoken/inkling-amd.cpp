@@ -595,6 +595,19 @@ static constexpr std::initializer_list<std::array<int, 3>> hc_post_gate_edges {
     { 3, 2, 2 }, // hc_post->src[2] == scale (post)
 };
 
+// x*clamp(limit/(sqrt(sum_rows(x*x))*s + b), lo, hi): a row L2-norm clip (Inkling 2's qk / relative clip)
+static constexpr std::initializer_list<ggml_op> row_norm_clip_pattern {
+    GGML_OP_SQR, GGML_OP_SUM_ROWS, GGML_OP_SQRT, GGML_OP_SCALE, GGML_OP_DIV, GGML_OP_CLAMP, GGML_OP_MUL };
+
+static constexpr std::initializer_list<std::array<int, 3>> row_norm_clip_edges {
+    { 1, 0, 0 }, // sum_rows->src[0] == sqr
+    { 2, 0, 1 }, // sqrt->src[0]     == sum_rows
+    { 3, 0, 2 }, // scale->src[0]    == sqrt
+    { 4, 1, 3 }, // div->src[1]      == scale (div->src[0] is the limit)
+    { 5, 0, 4 }, // clamp->src[0]    == div
+    { 6, 1, 5 }, // mul->src[1]      == clamp (mul->src[0] is x)
+};
+
 static constexpr std::initializer_list<std::array<int, 3>> topk_moe_early_softmax_norm_edges {
     { 1, 0, 0 }, // reshape->src[0]  == softmax
     { 2, 0, 0 }, // argsort->src[0]  == softmax
@@ -992,6 +1005,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_dsv4_hc_pre_gated_f32;
     vk_pipeline pipeline_dsv4_hc_post_f32;
     vk_pipeline pipeline_dsv4_hc_post_nocomb_f32;
+    vk_pipeline pipeline_row_norm_clip_f32;
     vk_pipeline pipeline_top_k_mask_f16;
     vk_pipeline pipeline_top_k_mask_f32;
     std::map<vk_solve_tri_pipeline_state, vk_pipeline> pipeline_solve_tri_f32;
@@ -1367,6 +1381,7 @@ struct ggml_backend_vk_context {
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
+    bool fused_row_norm_clip {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
 
     // for GGML_VK_PERF_LOGGER
