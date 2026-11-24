@@ -7687,7 +7687,7 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
         }
     }
 
-    vk_subbuffer d_D = ggml_vk_tensor_subbuffer(ctx, cgraph->nodes[node_idx + ctx->num_additional_fused_ops]);
+    vk_subbuffer d_D = ggml_vk_tensor_subbuffer(ctx, cgraph->nodes[node_idx + ctx->node_plan.num_additional_fused_ops]);
     vk_subbuffer d_Qx = ggml_vk_tensor_subbuffer(ctx, src0);
     vk_subbuffer d_Qy = ggml_vk_tensor_subbuffer(ctx, src1);
     vk_subbuffer d_X, d_Y;
@@ -7766,7 +7766,7 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
     uint32_t fusion_flags = 0;
 
     vk_subbuffer d_F0 = d_D;
-    if (ctx->num_additional_fused_ops > 0) {
+    if (ctx->node_plan.num_additional_fused_ops > 0) {
         const ggml_tensor * add = cgraph->nodes[node_idx + 1];
         const ggml_tensor * bias = add->src[0] == dst ? add->src[1] : add->src[0];
 
@@ -7775,7 +7775,7 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
     }
 
     vk_subbuffer d_F1 = d_D;
-    if (ctx->num_additional_fused_ops == 2) {
+    if (ctx->node_plan.num_additional_fused_ops == 2) {
         const ggml_tensor * add = cgraph->nodes[node_idx + 2];
         const ggml_tensor * bias = add->src[0] == cgraph->nodes[node_idx + 1] ? add->src[1] : add->src[0];
 
@@ -7858,7 +7858,7 @@ static void ggml_vk_mul_mat_vec_p021_f16_f32(ggml_backend_vk_context * ctx, vk_c
         ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
     }
 
-    vk_subbuffer d_D = ggml_vk_tensor_subbuffer(ctx, cgraph->nodes[node_idx + ctx->num_additional_fused_ops], true);
+    vk_subbuffer d_D = ggml_vk_tensor_subbuffer(ctx, cgraph->nodes[node_idx + ctx->node_plan.num_additional_fused_ops], true);
     vk_subbuffer d_Qx = ggml_vk_tensor_subbuffer(ctx, src0);
     vk_subbuffer d_Qy = ggml_vk_tensor_subbuffer(ctx, src1, true);
 
@@ -7866,7 +7866,7 @@ static void ggml_vk_mul_mat_vec_p021_f16_f32(ggml_backend_vk_context * ctx, vk_c
 
     uint32_t fusion_flags = 0;
 
-    if (ctx->num_additional_fused_ops > 0) {
+    if (ctx->node_plan.num_additional_fused_ops > 0) {
         const ggml_tensor * add = cgraph->nodes[node_idx + 1];
         const ggml_tensor * bias = add->src[0] == dst ? add->src[1] : add->src[0];
 
@@ -7875,7 +7875,7 @@ static void ggml_vk_mul_mat_vec_p021_f16_f32(ggml_backend_vk_context * ctx, vk_c
     }
 
     vk_subbuffer d_F1 = d_D;
-    if (ctx->num_additional_fused_ops > 1) {
+    if (ctx->node_plan.num_additional_fused_ops > 1) {
         const ggml_tensor * bias = cgraph->nodes[node_idx + 2]->src[1];
 
         d_F1 = ggml_vk_tensor_subbuffer(ctx, bias);
@@ -7889,7 +7889,7 @@ static void ggml_vk_mul_mat_vec_p021_f16_f32(ggml_backend_vk_context * ctx, vk_c
         0, 0, fusion_flags
     };
 
-    init_pushconst_tensor_offsets(ctx, pc, src0, src1, nullptr, nullptr, cgraph->nodes[node_idx + ctx->num_additional_fused_ops]);
+    init_pushconst_tensor_offsets(ctx, pc, src0, src1, nullptr, nullptr, cgraph->nodes[node_idx + ctx->node_plan.num_additional_fused_ops]);
 
     uint32_t workgroups_z = (uint32_t)ne12;
     // When gqa_ratio > 1, each invocation does multiple rows and we can launch fewer workgroups
@@ -7957,14 +7957,14 @@ static void ggml_vk_mul_mat_vec_nc_f16_f32(ggml_backend_vk_context * ctx, vk_con
         ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
     }
 
-    vk_subbuffer d_D = ggml_vk_tensor_subbuffer(ctx, cgraph->nodes[node_idx + ctx->num_additional_fused_ops], true);
+    vk_subbuffer d_D = ggml_vk_tensor_subbuffer(ctx, cgraph->nodes[node_idx + ctx->node_plan.num_additional_fused_ops], true);
     vk_subbuffer d_Qx = ggml_vk_tensor_subbuffer(ctx, src0);
     vk_subbuffer d_Qy = ggml_vk_tensor_subbuffer(ctx, src1, true);
     vk_subbuffer d_F0 = d_D;
 
     uint32_t fusion_flags = 0;
 
-    if (ctx->num_additional_fused_ops > 0) {
+    if (ctx->node_plan.num_additional_fused_ops > 0) {
         const ggml_tensor * add = cgraph->nodes[node_idx + 1];
         const ggml_tensor * bias = add->src[0] == dst ? add->src[1] : add->src[0];
 
@@ -7973,7 +7973,7 @@ static void ggml_vk_mul_mat_vec_nc_f16_f32(ggml_backend_vk_context * ctx, vk_con
     }
 
     vk_subbuffer d_F1 = d_D;
-    if (ctx->num_additional_fused_ops > 1) {
+    if (ctx->node_plan.num_additional_fused_ops > 1) {
         const ggml_tensor * bias = cgraph->nodes[node_idx + 2]->src[1];
 
         d_F1 = ggml_vk_tensor_subbuffer(ctx, bias);
@@ -7989,7 +7989,7 @@ static void ggml_vk_mul_mat_vec_nc_f16_f32(ggml_backend_vk_context * ctx, vk_con
         nb03, nb13, nb23, fusion_flags
     };
 
-    init_pushconst_tensor_offsets(ctx, pc, src0, src1, nullptr, nullptr, cgraph->nodes[node_idx + ctx->num_additional_fused_ops]);
+    init_pushconst_tensor_offsets(ctx, pc, src0, src1, nullptr, nullptr, cgraph->nodes[node_idx + ctx->node_plan.num_additional_fused_ops]);
 
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
         {
@@ -8016,7 +8016,7 @@ static int ggml_vk_fwht_pipeline_idx(int64_t n) {
 }
 
 bool ggml_vk_can_use_fwht(const ggml_backend_vk_context * ctx, const ggml_tensor * src1, const ggml_tensor * dst) {
-    if (ctx->num_additional_fused_ops != 0) {
+    if (ctx->node_plan.num_additional_fused_ops != 0) {
         return false;
     }
 
@@ -8324,7 +8324,7 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
                src1->ne[2] <= ctx->device->properties.limits.maxComputeWorkGroupCount[2]) {
         ggml_vk_mul_mat_vec_nc_f16_f32(ctx, subctx, cgraph, node_idx);
     // With one output row, B^T*A has the same flat output as A^T*B.
-    } else if (ctx->num_additional_fused_ops == 0 &&
+    } else if (ctx->node_plan.num_additional_fused_ops == 0 &&
                (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16) &&
                (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16 || src1->type == GGML_TYPE_BF16 || ggml_is_quantized(src1->type)) &&
                dst->ne[0] == 1 && dst->ne[1] > mul_mat_vec_max_cols &&
@@ -8809,7 +8809,7 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
         ggml_pipeline_request_descriptor_sets(ctx, dmmv, nei1);
     }
 
-    vk_subbuffer d_D = ggml_vk_tensor_subbuffer(ctx, cgraph->nodes[node_idx + ctx->num_additional_fused_ops]);
+    vk_subbuffer d_D = ggml_vk_tensor_subbuffer(ctx, cgraph->nodes[node_idx + ctx->node_plan.num_additional_fused_ops]);
     vk_subbuffer d_Qx = ggml_vk_tensor_subbuffer(ctx, src0);
     vk_subbuffer d_Qy = ggml_vk_tensor_subbuffer(ctx, src1);
     vk_subbuffer d_ids = ggml_vk_tensor_subbuffer(ctx, ids);
@@ -8884,7 +8884,7 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
 
     uint32_t fusion_flags = 0;
 
-    if (ctx->num_additional_fused_ops > 0) {
+    if (ctx->node_plan.num_additional_fused_ops > 0) {
         const ggml_tensor * bias = cgraph->nodes[node_idx + 1]->src[1];
 
         d_F0 = ggml_vk_tensor_subbuffer(ctx, bias);
@@ -8898,7 +8898,7 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
     }
 
     vk_subbuffer d_F1 = d_D;
-    if (ctx->num_additional_fused_ops > 1) {
+    if (ctx->node_plan.num_additional_fused_ops > 1) {
         const ggml_tensor * scale = cgraph->nodes[node_idx + 2]->src[1];
 
         d_F1 = ggml_vk_tensor_subbuffer(ctx, scale);
@@ -9925,14 +9925,14 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
         switch (op) {
         case GGML_OP_ADD:
         {
-            if ((ctx->num_additional_fused_ops > 0 || ctx->do_add_rms_partials) && (s0 == 2 || s1 == 2 || d == 2)) {
+            if ((ctx->node_plan.num_additional_fused_ops > 0 || ctx->do_add_rms_partials) && (s0 == 2 || s1 == 2 || d == 2)) {
                 return nullptr;
             }
-            if (ctx->num_additional_fused_ops > 0) {
+            if (ctx->node_plan.num_additional_fused_ops > 0) {
                 if (ctx->do_add_rms_partials) {
-                    return ctx->device->pipeline_multi_add_rms[ctx->num_additional_fused_ops];
+                    return ctx->device->pipeline_multi_add_rms[ctx->node_plan.num_additional_fused_ops];
                 } else {
-                    return ctx->device->pipeline_multi_add[ctx->num_additional_fused_ops];
+                    return ctx->device->pipeline_multi_add[ctx->node_plan.num_additional_fused_ops];
                 }
             }
             if (ctx->do_add_rms_partials) {
@@ -10100,12 +10100,12 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
     case GGML_OP_RMS_NORM:
         if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
             if (ctx->do_add_rms_partials) {
-                return ctx->fused_rms_norm_mode == RMS_NORM_MUL ? ctx->device->pipeline_rms_norm_mul_partials_f32 : ctx->device->pipeline_rms_norm_partials_f32;
+                return ctx->node_plan.fused_rms_norm_mode == RMS_NORM_MUL ? ctx->device->pipeline_rms_norm_mul_partials_f32 : ctx->device->pipeline_rms_norm_partials_f32;
             }
-            return ggml_vk_rms_norm_pipeline(ctx->device->pipeline_rms_norm[0][ctx->fused_rms_norm_mode == RMS_NORM_MUL], src0->ne[0]);
+            return ggml_vk_rms_norm_pipeline(ctx->device->pipeline_rms_norm[0][ctx->node_plan.fused_rms_norm_mode == RMS_NORM_MUL], src0->ne[0]);
         }
         if (src0->type == GGML_TYPE_BF16 && dst->type == GGML_TYPE_BF16 && !ctx->do_add_rms_partials) {
-            return ggml_vk_rms_norm_pipeline(ctx->device->pipeline_rms_norm[1][ctx->fused_rms_norm_mode == RMS_NORM_MUL], src0->ne[0]);
+            return ggml_vk_rms_norm_pipeline(ctx->device->pipeline_rms_norm[1][ctx->node_plan.fused_rms_norm_mode == RMS_NORM_MUL], src0->ne[0]);
         }
         return nullptr;
     case GGML_OP_RMS_NORM_BACK:
@@ -10126,7 +10126,7 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
         GGML_ASSERT(!src1 || src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16);
         GGML_ASSERT(!src2 || src2->type == GGML_TYPE_F32);
 
-        if (ctx->num_additional_fused_ops) {
+        if (ctx->node_plan.num_additional_fused_ops) {
             uint32_t idx = (uint32_t)ceilf(log2f(float(dst->ne[0])));
             GGML_ASSERT(idx < num_topk_moe_pipelines);
             // use n_experts from push constant if it's not equal to the power of two spec constant
@@ -10149,7 +10149,7 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
     case GGML_OP_ROPE:
     case GGML_OP_ROPE_BACK:
         {
-            const ggml_tensor *rope = ctx->num_additional_fused_ops == 2 ? dst->src[0]->src[0] : dst;
+            const ggml_tensor *rope = ctx->node_plan.num_additional_fused_ops == 2 ? dst->src[0]->src[0] : dst;
             const int mode = ((const int32_t *) rope->op_params)[2];
             const bool is_neox = mode & GGML_ROPE_TYPE_NEOX;
             const bool is_mrope = mode & GGML_ROPE_TYPE_MROPE;
@@ -10348,7 +10348,7 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
         return nullptr;
     case GGML_OP_SSM_CONV:
         if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
-            switch (ctx->num_additional_fused_ops) {
+            switch (ctx->node_plan.num_additional_fused_ops) {
                 case 0:  return ctx->device->pipeline_ssm_conv_f32;
                 case 1:  return ctx->device->pipeline_ssm_conv_silu_f32;
                 case 2:  return ctx->device->pipeline_ssm_conv_bias_silu_f32;
@@ -11020,18 +11020,18 @@ void ggml_vk_acc(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_t
 
 void ggml_vk_multi_add(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cgraph * cgraph, int node_idx) {
     const ggml_tensor *first_node = cgraph->nodes[node_idx];
-    const ggml_tensor *dst = cgraph->nodes[node_idx + ctx->num_additional_fused_ops];
+    const ggml_tensor *dst = cgraph->nodes[node_idx + ctx->node_plan.num_additional_fused_ops];
 
     // Make a list of all the tensors used by the op.
     // Last element of the list is the dest tensor.
     const ggml_tensor *tensors[MAX_PARAMETER_COUNT];
-    uint32_t num_srcs = ctx->num_additional_fused_ops + 2;
+    uint32_t num_srcs = ctx->node_plan.num_additional_fused_ops + 2;
     uint32_t num_tensors = num_srcs + 1;
     GGML_ASSERT(num_tensors + ctx->do_add_rms_partials <= MAX_PARAMETER_COUNT);
 
     tensors[0] = first_node->src[0];
     tensors[1] = first_node->src[1];
-    for (int32_t i = 0; i < ctx->num_additional_fused_ops; ++i) {
+    for (int32_t i = 0; i < ctx->node_plan.num_additional_fused_ops; ++i) {
         // check whether the previous result is src[0] or src[1]
         if (cgraph->nodes[node_idx + i] == cgraph->nodes[node_idx + i + 1]->src[0]) {
             tensors[i+2] = cgraph->nodes[node_idx + i + 1]->src[1];
@@ -11606,9 +11606,9 @@ void ggml_vk_ssm_conv(ggml_backend_vk_context * ctx, vk_context& subctx, const s
     ggml_tensor * dst = conv;
     const ggml_tensor * bias = nullptr;
 
-    if (ctx->num_additional_fused_ops == 1) {
+    if (ctx->node_plan.num_additional_fused_ops == 1) {
         dst = cgraph->nodes[node_idx + 1]; // silu
-    } else if (ctx->num_additional_fused_ops == 2) {
+    } else if (ctx->node_plan.num_additional_fused_ops == 2) {
         ggml_tensor * add = cgraph->nodes[node_idx + 1];
         bias = (add->src[0] == conv) ? add->src[1] : add->src[0];
         dst = cgraph->nodes[node_idx + 2]; // silu
@@ -12039,8 +12039,8 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
     ggml_tensor * rms = cgraph->nodes[node_idx];
     const ggml_tensor * src0 = rms->src[0];
 
-    if (ctx->fused_rms_norm_mode == RMS_NORM_VIEW_SET_ROWS) {
-        GGML_ASSERT(ctx->num_additional_fused_ops == 2);
+    if (ctx->node_plan.fused_rms_norm_mode == RMS_NORM_VIEW_SET_ROWS) {
+        GGML_ASSERT(ctx->node_plan.num_additional_fused_ops == 2);
         ggml_tensor * set_rows = cgraph->nodes[node_idx + 2];
         const ggml_tensor * indices = set_rows->src[1];
         vk_op_binary_push_constants pc = ggml_vk_rms_norm_push_constants(src0, src0, set_rows, op_params[0], 0);
@@ -12064,13 +12064,13 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
         return;
     }
 
-    if (ctx->fused_rms_norm_mode == RMS_NORM_MUL_ADD || ctx->fused_rms_norm_mode == RMS_NORM_MUL_ADD_MUL) {
+    if (ctx->node_plan.fused_rms_norm_mode == RMS_NORM_MUL_ADD || ctx->node_plan.fused_rms_norm_mode == RMS_NORM_MUL_ADD_MUL) {
         ggml_tensor * mul = cgraph->nodes[node_idx + 1];
         ggml_tensor * add = cgraph->nodes[node_idx + 2];
         const ggml_tensor * weight = mul->src[0] == rms ? mul->src[1] : mul->src[0];
         const ggml_tensor * residual = add->src[0] == mul ? add->src[1] : add->src[0];
-        const bool do_post_multiply = ctx->fused_rms_norm_mode == RMS_NORM_MUL_ADD_MUL;
-        GGML_ASSERT(ctx->num_additional_fused_ops == (do_post_multiply ? 3 : 2));
+        const bool do_post_multiply = ctx->node_plan.fused_rms_norm_mode == RMS_NORM_MUL_ADD_MUL;
+        GGML_ASSERT(ctx->node_plan.num_additional_fused_ops == (do_post_multiply ? 3 : 2));
         ggml_tensor * dst = do_post_multiply ? cgraph->nodes[node_idx + 3] : add;
         const ggml_tensor * post_scale = do_post_multiply ?
             (dst->src[0] == add ? dst->src[1] : dst->src[0]) : src0;
@@ -12121,7 +12121,7 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
     ggml_tensor * dst;
     const ggml_tensor * src1;
 
-    if (ctx->fused_rms_norm_mode != RMS_NORM_COUNT) {
+    if (ctx->node_plan.fused_rms_norm_mode != RMS_NORM_COUNT) {
         ggml_tensor * mul = cgraph->nodes[node_idx + 1];
         dst = mul;
         src1 = mul->src[0] == rms ? mul->src[1] : mul->src[0];
@@ -12133,8 +12133,8 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
     const uint32_t num_partials = ctx->do_add_rms_partials ? ggml_vk_rms_num_partials(ctx, dst) : 0;
     vk_op_binary_push_constants bin = ggml_vk_rms_norm_push_constants(src0, src1, dst, op_params[0], num_partials);
 
-    if (ctx->fused_rms_norm_mode == RMS_NORM_MUL_ROPE ||
-        ctx->fused_rms_norm_mode == RMS_NORM_MUL_ROPE_VIEW_SET_ROWS) {
+    if (ctx->node_plan.fused_rms_norm_mode == RMS_NORM_MUL_ROPE ||
+        ctx->node_plan.fused_rms_norm_mode == RMS_NORM_MUL_ROPE_VIEW_SET_ROWS) {
         static constexpr uint32_t max_tensors = 7;
         const ggml_tensor *tensors[max_tensors] {};
 
@@ -12144,15 +12144,15 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
 
         ggml_tensor *other_src = mul->src[0] == rms ? mul->src[1] : mul->src[0];
 
-        bool do_set_rows = ctx->fused_rms_norm_mode == RMS_NORM_MUL_ROPE_VIEW_SET_ROWS;
-        GGML_ASSERT(ctx->num_additional_fused_ops == (do_set_rows ? 4 : 2));
+        bool do_set_rows = ctx->node_plan.fused_rms_norm_mode == RMS_NORM_MUL_ROPE_VIEW_SET_ROWS;
+        GGML_ASSERT(ctx->node_plan.num_additional_fused_ops == (do_set_rows ? 4 : 2));
 
         tensors[0] = rms->src[0];
         tensors[1] = other_src;
         tensors[2] = mul;
         tensors[3] = rope->src[1]; // pos
         tensors[4] = rope->src[2]; // ff
-        tensors[5] = cgraph->nodes[node_idx + ctx->num_additional_fused_ops]; // dst
+        tensors[5] = cgraph->nodes[node_idx + ctx->node_plan.num_additional_fused_ops]; // dst
         tensors[6] = do_set_rows ? tensors[5]->src[1] : nullptr;
         const uint32_t set_rows_stride = do_set_rows ? tensors[5]->nb[1] / ggml_type_size(tensors[5]->type) : 0;
 
@@ -12215,7 +12215,7 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
                 ggml_vk_subbuffer(ctx, buf[6], offset[6]),
             }, pc, elements);
     } else {
-        GGML_ASSERT(ctx->fused_rms_norm_mode == RMS_NORM_MUL || ctx->fused_rms_norm_mode == RMS_NORM_COUNT);
+        GGML_ASSERT(ctx->node_plan.fused_rms_norm_mode == RMS_NORM_MUL || ctx->node_plan.fused_rms_norm_mode == RMS_NORM_COUNT);
         ggml_vk_op_f32<vk_op_binary_push_constants>(ctx, subctx, src0, src1, nullptr, nullptr, dst, GGML_OP_RMS_NORM, std::move(bin));
     }
 
@@ -12390,13 +12390,13 @@ void ggml_vk_soft_max_back(ggml_backend_vk_context * ctx, vk_context& subctx, co
 }
 
 void ggml_vk_topk_moe(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cgraph * cgraph, int node_idx) {
-    topk_moe_mode mode = ctx->fused_topk_moe_mode;
+    topk_moe_mode mode = ctx->node_plan.fused_topk_moe_mode;
     const bool has_bias = mode == TOPK_MOE_SIGMOID_NORM_BIAS || mode == TOPK_MOE_SQRT_SOFTPLUS_NORM_BIAS;
     ggml_tensor * logits = cgraph->nodes[node_idx + 0]->src[0];
     ggml_tensor * bias = mode == TOPK_MOE_SIGMOID_NORM_BIAS       ? cgraph->nodes[node_idx + 2]->src[1] :
                          mode == TOPK_MOE_SQRT_SOFTPLUS_NORM_BIAS ? cgraph->nodes[node_idx + 3]->src[1] :
                                                                    logits;
-    ggml_tensor * weights = cgraph->nodes[node_idx + ctx->num_additional_fused_ops];
+    ggml_tensor * weights = cgraph->nodes[node_idx + ctx->node_plan.num_additional_fused_ops];
     ggml_tensor * ids = mode == TOPK_MOE_SIGMOID_NORM_BIAS       ? cgraph->nodes[node_idx + 4] :
                         mode == TOPK_MOE_SQRT_SOFTPLUS_NORM_BIAS ? cgraph->nodes[node_idx + 5] :
                         mode == TOPK_MOE_LATE_SOFTMAX             ? cgraph->nodes[node_idx + 1] :
@@ -12435,10 +12435,15 @@ void ggml_vk_topk_moe(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cg
         pc.clamp_max = ggml_get_op_params_f32(clamp, 1);
     }
     if (mode == TOPK_MOE_SIGMOID_NORM_BIAS) {
-        ggml_tensor * clamp = cgraph->nodes[node_idx + 8];
-        GGML_ASSERT(clamp->op == GGML_OP_CLAMP);
-        pc.clamp_min = ggml_get_op_params_f32(clamp, 0);
-        pc.clamp_max = ggml_get_op_params_f32(clamp, 1);
+        ggml_tensor * guard = cgraph->nodes[node_idx + 8];
+        if (guard->op == GGML_OP_SCALE) {
+            // sum*1 + eps (topk_moe_sigmoid_norm_bias_eps)
+            pc.sum_bias = ggml_get_op_params_f32(guard, 1);
+        } else {
+            GGML_ASSERT(guard->op == GGML_OP_CLAMP);
+            pc.clamp_min = ggml_get_op_params_f32(guard, 0);
+            pc.clamp_max = ggml_get_op_params_f32(guard, 1);
+        }
     }
     if (mode == TOPK_MOE_SQRT_SOFTPLUS_NORM_BIAS) {
         ggml_tensor * clamp = cgraph->nodes[node_idx + 9];
@@ -12458,7 +12463,7 @@ void ggml_vk_topk_moe(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cg
                                                                  GATING_FUNC_SOFTMAX;
     pc.has_bias = has_bias;
     pc.with_norm = mode == TOPK_MOE_EARLY_SOFTMAX_NORM || has_bias;
-    if (ctx->fused_topk_moe_scale) {
+    if (ctx->node_plan.fused_topk_moe_scale) {
         GGML_ASSERT(weights->op == GGML_OP_SCALE);
         pc.output_scale = ggml_get_op_params_f32(weights, 0);
         pc.output_bias = ggml_get_op_params_f32(weights, 1);
@@ -12485,7 +12490,7 @@ void ggml_vk_rope(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
     uint32_t set_rows_stride = 0;
     // Fused rope + view + set_rows passes the set_rows destination stride in set_rows_stride
     // and overrides the dst and sets src3=row_indices
-    if (ctx->num_additional_fused_ops > 0) {
+    if (ctx->node_plan.num_additional_fused_ops > 0) {
         set_rows_stride = cgraph->nodes[node_idx + 2]->nb[1] / ggml_type_size(cgraph->nodes[node_idx + 2]->type);
         src3 = cgraph->nodes[node_idx + 2]->src[1];
         dst = cgraph->nodes[node_idx + 2];
@@ -12742,8 +12747,8 @@ void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
 
 void ggml_vk_topk_qsa(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_cgraph * cgraph, int node_idx) {
     const ggml_tensor * get_rows = cgraph->nodes[node_idx + 0];
-    const ggml_tensor * add      = cgraph->nodes[node_idx + ctx->num_additional_fused_ops - 1];
-    ggml_tensor *       top_k    = cgraph->nodes[node_idx + ctx->num_additional_fused_ops];
+    const ggml_tensor * add      = cgraph->nodes[node_idx + ctx->node_plan.num_additional_fused_ops - 1];
+    ggml_tensor *       top_k    = cgraph->nodes[node_idx + ctx->node_plan.num_additional_fused_ops];
 
     const ggml_tensor * scores   = get_rows->src[0]; // [n_tps, n_blocks, n_stream]
     const ggml_tensor * cell_blk = get_rows->src[1]; // [n_kv, n_stream]
@@ -13505,7 +13510,7 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
     ggml_tensor * src3 = node->src[3];
 
     if (node->op == GGML_OP_ADD) {
-        int next_node_idx = node_idx + 1 + ctx->num_additional_fused_ops;
+        int next_node_idx = node_idx + 1 + ctx->node_plan.num_additional_fused_ops;
         if (next_node_idx < cgraph->n_nodes &&
             cgraph->nodes[next_node_idx]->op == GGML_OP_RMS_NORM &&
             cgraph->nodes[next_node_idx]->src[0] == cgraph->nodes[next_node_idx - 1] &&
@@ -13563,10 +13568,10 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         // For all fused ops, check if the destination node or any of the source
         // nodes require synchronization.
-        for (int32_t i = 0; i < ctx->num_additional_fused_ops + 1 && !need_sync; ++i) {
+        for (int32_t i = 0; i < ctx->node_plan.num_additional_fused_ops + 1 && !need_sync; ++i) {
             const ggml_tensor *cur_node = cgraph->nodes[node_idx + i];
             // If the node actually writes to memory, then check if it needs to sync
-            if (ctx->fused_ops_write_mask & (1 << i)) {
+            if (ctx->node_plan.fused_ops_write_mask & (1 << i)) {
                 if (overlaps_unsynced(cur_node, ctx->unsynced_nodes_read) || overlaps_unsynced(cur_node, ctx->unsynced_nodes_written)) {
                     need_sync = true;
                     break;
@@ -13598,10 +13603,10 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
             }
         }
         // Add all fused nodes to the unsynchronized lists.
-        for (int32_t i = 0; i < ctx->num_additional_fused_ops + 1; ++i) {
+        for (int32_t i = 0; i < ctx->node_plan.num_additional_fused_ops + 1; ++i) {
             const ggml_tensor *cur_node = cgraph->nodes[node_idx + i];
             // Multiple outputs could be written, e.g. in topk_moe. Add them all to the list.
-            if (ctx->fused_ops_write_mask & (1 << i)) {
+            if (ctx->node_plan.fused_ops_write_mask & (1 << i)) {
                 ctx->unsynced_nodes_written.push_back(cur_node);
             }
             for (uint32_t j = 0; j < GGML_MAX_SRC; ++j) {
@@ -13613,7 +13618,7 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         }
     }
     if (vk_enable_sync_logger) {
-        for (int i = 0; i < ctx->num_additional_fused_ops + 1; ++i) {
+        for (int i = 0; i < ctx->node_plan.num_additional_fused_ops + 1; ++i) {
             auto *n = cgraph->nodes[node_idx + i];
             std::cerr << node_idx + i << " " << ggml_op_name(n->op) << " " <<  n->name;
             if (n->op == GGML_OP_GLU) {
@@ -13628,7 +13633,7 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
     }
 
     // closed explicitly below, and by the destructor on the early returns
-    ggml_vk_debug_label dbg(compute_ctx, cgraph, node_idx, ctx->num_additional_fused_ops);
+    ggml_vk_debug_label dbg(compute_ctx, cgraph, node_idx, ctx->node_plan.num_additional_fused_ops);
 
     switch (node->op) {
     case GGML_OP_REPEAT:
@@ -13645,7 +13650,7 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_GET_ROWS:
-        if (ctx->fused_topk_qsa) {
+        if (ctx->node_plan.fused_topk_qsa) {
             ggml_vk_topk_qsa(ctx, compute_ctx, cgraph, node_idx);
         } else {
             ggml_vk_get_rows(ctx, compute_ctx, src0, src1, node);
@@ -13657,7 +13662,7 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_ADD:
-        if (ctx->num_additional_fused_ops) {
+        if (ctx->node_plan.num_additional_fused_ops) {
             ggml_vk_multi_add(ctx, compute_ctx, cgraph, node_idx);
         } else {
             ggml_vk_add(ctx, compute_ctx, src0, src1, node);
@@ -13671,7 +13676,7 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_MUL:
-        if (ctx->num_additional_fused_ops) {
+        if (ctx->node_plan.num_additional_fused_ops) {
             ggml_vk_snake_dispatch_fused(ctx, compute_ctx, cgraph, node_idx);
         } else {
             ggml_vk_mul(ctx, compute_ctx, src0, src1, node);
@@ -13707,8 +13712,8 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_SCALE:
-        if (ctx->fused_hc_post_gate) {
-            ggml_tensor * hc_post = cgraph->nodes[node_idx + ctx->num_additional_fused_ops];
+        if (ctx->node_plan.fused_hc_post_gate) {
+            ggml_tensor * hc_post = cgraph->nodes[node_idx + ctx->node_plan.num_additional_fused_ops];
             ggml_vk_dsv4_hc_post(ctx, compute_ctx, hc_post->src[0], hc_post->src[1], hc_post->src[2], hc_post->src[3], hc_post, node);
         } else {
             ggml_vk_scale(ctx, compute_ctx, src0, node);
@@ -13716,7 +13721,7 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_SQR:
-        if (ctx->fused_row_norm_clip) {
+        if (ctx->node_plan.fused_row_norm_clip) {
             ggml_vk_row_norm_clip(ctx, compute_ctx, cgraph, node_idx);
         } else {
             ggml_vk_sqr(ctx, compute_ctx, src0, node);
@@ -13797,15 +13802,15 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_UNARY:
-        if (ctx->fused_topk_moe_mode != TOPK_MOE_COUNT) {
+        if (ctx->node_plan.fused_topk_moe_mode != TOPK_MOE_COUNT) {
             ggml_vk_topk_moe(ctx, compute_ctx, cgraph, node_idx);
             break;
         }
-        if (ctx->fused_control_mix) {
+        if (ctx->node_plan.fused_control_mix) {
             ggml_vk_control_mix(ctx, compute_ctx, cgraph, node_idx);
             break;
         }
-        if (ctx->num_additional_fused_ops) {
+        if (ctx->node_plan.num_additional_fused_ops) {
             ggml_vk_unary_mul(ctx, compute_ctx, cgraph, node_idx);
             break;
         }
@@ -13858,7 +13863,7 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         }
         break;
     case GGML_OP_SOFT_MAX:
-        if (ctx->fused_topk_moe_mode != TOPK_MOE_COUNT) {
+        if (ctx->node_plan.fused_topk_moe_mode != TOPK_MOE_COUNT) {
             ggml_vk_topk_moe(ctx, compute_ctx, cgraph, node_idx);
         } else {
             ggml_vk_soft_max(ctx, compute_ctx, src0, src1, src2, node);
@@ -13878,7 +13883,7 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_ARGSORT:
-        if (ctx->fused_topk_moe_mode != TOPK_MOE_COUNT) {
+        if (ctx->node_plan.fused_topk_moe_mode != TOPK_MOE_COUNT) {
             ggml_vk_topk_moe(ctx, compute_ctx, cgraph, node_idx);
         } else {
             ggml_vk_argsort(ctx, compute_ctx, src0, node);
@@ -15609,6 +15614,283 @@ static int32_t find_first_set(uint32_t x) {
     return ret;
 }
 
+static vk_graph_node_plan ggml_vk_plan_node(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int i) {
+    vk_graph_node_plan plan;
+    // op_srcs_fused_elementwise indicates whether an op's srcs all contribute to
+    // the fused result in an elementwise-way. This affects whether the memory for
+    // the src is allowed to overlap the memory for the destination.
+    // The array is sized to handle the largest fusion (asserted later).
+    bool op_srcs_fused_elementwise[13];
+
+    if (!ctx->device->disable_fusion) {
+        uint32_t num_adds = ggml_vk_fuse_multi_add(ctx, cgraph, i);
+        if (num_adds) {
+            plan.num_additional_fused_ops = num_adds - 1;
+            plan.fusion_name = "MULTI_ADD";
+            std::fill_n(op_srcs_fused_elementwise, plan.num_additional_fused_ops + 1, true);
+        } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_ADD })) {
+            plan.num_additional_fused_ops = 2;
+            plan.fusion_name = "MUL_MAT_ADD_ADD";
+            op_srcs_fused_elementwise[0] = false;
+            op_srcs_fused_elementwise[1] = true;
+            op_srcs_fused_elementwise[2] = true;
+        } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ADD })) {
+            plan.num_additional_fused_ops = 1;
+            plan.fusion_name = "MUL_MAT_ADD";
+            op_srcs_fused_elementwise[0] = false;
+            op_srcs_fused_elementwise[1] = true;
+        } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_MUL_MAT_ID, GGML_OP_ADD_ID, GGML_OP_MUL })) {
+            plan.num_additional_fused_ops = 2;
+            plan.fusion_name = "MUL_MAT_ID_ADD_ID_MUL";
+            op_srcs_fused_elementwise[0] = false;
+            op_srcs_fused_elementwise[1] = true;
+            op_srcs_fused_elementwise[2] = true;
+        } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_MUL_MAT_ID, GGML_OP_ADD_ID })) {
+            plan.num_additional_fused_ops = 1;
+            plan.fusion_name = "MUL_MAT_ID_ADD_ID";
+            op_srcs_fused_elementwise[0] = false;
+            op_srcs_fused_elementwise[1] = true;
+        } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_MUL_MAT_ID, GGML_OP_MUL })) {
+            plan.num_additional_fused_ops = 1;
+            plan.fusion_name = "MUL_MAT_ID_MUL";
+            op_srcs_fused_elementwise[0] = false;
+            op_srcs_fused_elementwise[1] = true;
+        } else if (ggml_can_fuse_subgraph(cgraph, i, rms_norm_mul_rope_view_set_rows_pattern, { i + 4 }) &&
+                   ggml_check_edges(cgraph, i, rms_norm_mul_rope_view_set_rows_edges) &&
+                   ggml_vk_can_fuse_rms_norm_mul_rope(ctx, cgraph, i) &&
+                   ggml_vk_can_fuse_rope_set_rows(ctx, cgraph, i + 2)) {
+            plan.num_additional_fused_ops = 4;
+            plan.fused_rms_norm_mode = RMS_NORM_MUL_ROPE_VIEW_SET_ROWS;
+            plan.fusion_name = "RMS_NORM_MUL_ROPE_VIEW_SET_ROWS";
+            op_srcs_fused_elementwise[0] = false;
+            op_srcs_fused_elementwise[1] = false;
+            op_srcs_fused_elementwise[2] = false;
+            op_srcs_fused_elementwise[3] = false;
+            op_srcs_fused_elementwise[4] = false;
+        } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE }) &&
+                   ggml_vk_can_fuse_rms_norm_mul_rope(ctx, cgraph, i)) {
+            plan.num_additional_fused_ops = 2;
+            plan.fused_rms_norm_mode = RMS_NORM_MUL_ROPE;
+            plan.fusion_name = "RMS_NORM_MUL_ROPE";
+            // rope is approximately elementwise - whole rows are done by a single workgroup and it's row-wise
+            op_srcs_fused_elementwise[0] = false;
+            op_srcs_fused_elementwise[1] = true;
+            op_srcs_fused_elementwise[2] = true;
+        } else if (ggml_can_fuse_subgraph(cgraph, i, hc_post_gate_pattern, { i + 3 }) &&
+                   ggml_check_edges(cgraph, i, hc_post_gate_edges) &&
+                   ggml_vk_can_fuse_hc_post_gate(cgraph, i)) {
+            plan.num_additional_fused_ops = hc_post_gate_pattern.size() - 1;
+            plan.fused_hc_post_gate = true;
+            plan.fusion_name = "HC_POST_GATE";
+            std::fill_n(op_srcs_fused_elementwise, plan.num_additional_fused_ops + 1, false);
+        } else if (ggml_can_fuse_subgraph(cgraph, i, control_mix_pattern, { i + 5 }) &&
+                   ggml_check_edges(cgraph, i, control_mix_edges) &&
+                   ggml_vk_can_fuse_control_mix(cgraph, i)) {
+            plan.num_additional_fused_ops = control_mix_pattern.size() - 1;
+            plan.fused_control_mix = true;
+            plan.fusion_name = "CONTROL_MIX";
+            // element-wise: each output reads only its own element of every source
+            std::fill_n(op_srcs_fused_elementwise, plan.num_additional_fused_ops + 1, true);
+        } else if (ggml_can_fuse_subgraph(cgraph, i, row_norm_clip_pattern, { i + 6 }) &&
+                   ggml_check_edges(cgraph, i, row_norm_clip_edges) &&
+                   ggml_vk_can_fuse_row_norm_clip(cgraph, i)) {
+            plan.num_additional_fused_ops = row_norm_clip_pattern.size() - 1;
+            plan.fused_row_norm_clip = true;
+            plan.fusion_name = "ROW_NORM_CLIP";
+            // a row is reduced before it is written: x must not overlap the output
+            std::fill_n(op_srcs_fused_elementwise, plan.num_additional_fused_ops + 1, false);
+        } else if (ggml_vk_can_fuse(ctx, cgraph, i, rms_norm_mul_add_mul_pattern)) {
+            plan.num_additional_fused_ops = 3;
+            plan.fused_rms_norm_mode = RMS_NORM_MUL_ADD_MUL;
+            plan.fusion_name = "RMS_NORM_MUL_ADD_MUL";
+            std::fill_n(op_srcs_fused_elementwise, 4, true);
+        } else if (ggml_vk_can_fuse(ctx, cgraph, i, rms_norm_mul_add_pattern)) {
+            plan.num_additional_fused_ops = 2;
+            plan.fused_rms_norm_mode = RMS_NORM_MUL_ADD;
+            plan.fusion_name = "RMS_NORM_MUL_ADD";
+            std::fill_n(op_srcs_fused_elementwise, 3, true);
+        } else if (ggml_can_fuse_subgraph(cgraph, i, rms_norm_view_set_rows_pattern, { i + 2 }) &&
+                   ggml_check_edges(cgraph, i, rms_norm_view_set_rows_edges) &&
+                   ggml_vk_can_fuse_rms_norm_set_rows(ctx, cgraph, i)) {
+            plan.num_additional_fused_ops = 2;
+            plan.fused_rms_norm_mode = RMS_NORM_VIEW_SET_ROWS;
+            plan.fusion_name = "RMS_NORM_VIEW_SET_ROWS";
+            std::fill_n(op_srcs_fused_elementwise, 3, false);
+        } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL })) {
+            plan.num_additional_fused_ops = 1;
+            plan.fused_rms_norm_mode = RMS_NORM_MUL;
+            plan.fusion_name = "RMS_NORM_MUL";
+            // rms_norm is not elementwise, but whole rows must be consumed and the scale factor computed before
+            // they are overwritten, and one workgroup per row. So close enough.
+            op_srcs_fused_elementwise[0] = true;
+            op_srcs_fused_elementwise[1] = true;
+        } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL })) {
+            plan.num_additional_fused_ops = 1;
+            switch (ggml_get_unary_op(cgraph->nodes[i])) {
+                case GGML_UNARY_OP_GELU:     plan.fusion_name = "GELU_MUL";     break;
+                case GGML_UNARY_OP_SIGMOID:  plan.fusion_name = "SIGMOID_MUL";  break;
+                case GGML_UNARY_OP_SILU:     plan.fusion_name = "SILU_MUL";     break;
+                default:                     plan.fusion_name = "SOFTPLUS_MUL"; break;
+            }
+            op_srcs_fused_elementwise[0] = true;
+            op_srcs_fused_elementwise[1] = true;
+        } else if (ggml_vk_can_fuse_ssm_conv(ctx, cgraph, i, 2)) {
+            plan.num_additional_fused_ops = 2;
+            plan.fusion_name = "SSM_CONV_BIAS_SILU";
+            // ssm_conv reads multiple input tokens per output, so it's not elementwise w.r.t. its srcs.
+            // The downstream add and silu are elementwise on the conv output.
+            op_srcs_fused_elementwise[0] = false;
+            op_srcs_fused_elementwise[1] = true;
+            op_srcs_fused_elementwise[2] = true;
+        } else if (ggml_vk_can_fuse_ssm_conv(ctx, cgraph, i, 1)) {
+            plan.num_additional_fused_ops = 1;
+            plan.fusion_name = "SSM_CONV_SILU";
+            op_srcs_fused_elementwise[0] = false;
+            op_srcs_fused_elementwise[1] = true;
+        } else if (ggml_can_fuse_subgraph(cgraph, i, rope_view_set_rows_pattern, { i + 2 }) &&
+                   ggml_check_edges(cgraph, i, rope_view_set_rows_edges) &&
+                   ggml_vk_can_fuse_rope_set_rows(ctx, cgraph, i)) {
+            plan.num_additional_fused_ops = 2;
+            plan.fusion_name = "ROPE_VIEW_SET_ROWS";
+            op_srcs_fused_elementwise[0] = false;
+            op_srcs_fused_elementwise[1] = false;
+            op_srcs_fused_elementwise[2] = false;
+        } else if (ggml_vk_can_fuse_snake(ctx, cgraph, i)) {
+            plan.num_additional_fused_ops = 4;
+            plan.fusion_name = "SNAKE";
+            // elementwise=true: snake.comp is safe under exact aliasing because each
+            // thread reads data_x[idx] into a register before writing data_d[idx]
+            // with a data dependency on that register. The overlap check still
+            // rejects partial overlaps (different base or size).
+            std::fill_n(op_srcs_fused_elementwise, 5, true);
+        } else if (ggml_vk_can_fuse_topk_qsa(ctx, cgraph, i)) {
+            plan.num_additional_fused_ops = topk_qsa_pattern.size() - 1;
+            plan.fused_topk_qsa = true;
+            plan.fusion_name = "TOPK_QSA";
+            std::fill_n(op_srcs_fused_elementwise, plan.num_additional_fused_ops + 1, false);
+        } else if (ggml_can_fuse_subgraph(cgraph, i, topk_moe_early_softmax_norm, { i + 3, i + 9 }) &&
+                   ggml_check_edges(cgraph, i, topk_moe_early_softmax_norm_edges) &&
+                   ggml_vk_can_fuse_topk_moe(ctx, cgraph, i, TOPK_MOE_EARLY_SOFTMAX_NORM)) {
+            plan.num_additional_fused_ops = topk_moe_early_softmax_norm.size() - 1;
+            // view of argsort writes to memory
+            plan.fused_ops_write_mask |= 1 << 3;
+            plan.fused_topk_moe_mode = TOPK_MOE_EARLY_SOFTMAX_NORM;
+            plan.fusion_name = "TOPK_MOE_EARLY_SOFTMAX_NORM";
+            std::fill_n(op_srcs_fused_elementwise, plan.num_additional_fused_ops + 1, false);
+        } else if (ggml_can_fuse_subgraph(cgraph, i, topk_moe_sigmoid_norm_bias_eps, { i + 4, i + 10 }) &&
+                   ggml_check_edges(cgraph, i, topk_moe_sigmoid_norm_bias_edges) &&
+                   ggml_get_op_params_f32(cgraph->nodes[i + 8], 0) == 1.0f &&
+                   ggml_vk_can_fuse_topk_moe(ctx, cgraph, i, TOPK_MOE_SIGMOID_NORM_BIAS)) {
+            plan.num_additional_fused_ops = topk_moe_sigmoid_norm_bias_eps.size() - 1;
+            // view of argsort writes to memory
+            plan.fused_ops_write_mask |= 1 << 4;
+            plan.fused_topk_moe_mode = TOPK_MOE_SIGMOID_NORM_BIAS;
+            plan.fusion_name = "TOPK_MOE_SIGMOID_NORM_BIAS_EPS";
+            std::fill_n(op_srcs_fused_elementwise, plan.num_additional_fused_ops + 1, false);
+        } else if (ggml_can_fuse_subgraph(cgraph, i, topk_moe_sigmoid_norm_bias, { i + 4, i + 10 }) &&
+                   ggml_check_edges(cgraph, i, topk_moe_sigmoid_norm_bias_edges) &&
+                   ggml_vk_can_fuse_topk_moe(ctx, cgraph, i, TOPK_MOE_SIGMOID_NORM_BIAS)) {
+            plan.num_additional_fused_ops = topk_moe_sigmoid_norm_bias.size() - 1;
+            // view of argsort writes to memory
+            plan.fused_ops_write_mask |= 1 << 4;
+            plan.fused_topk_moe_mode = TOPK_MOE_SIGMOID_NORM_BIAS;
+            plan.fusion_name = "TOPK_MOE_SIGMOID_NORM_BIAS";
+            std::fill_n(op_srcs_fused_elementwise, plan.num_additional_fused_ops + 1, false);
+        } else if (ggml_can_fuse_subgraph(cgraph, i, topk_moe_sqrt_softplus_norm_bias, { i + 5, i + 11 }) &&
+                   ggml_check_edges(cgraph, i, topk_moe_sqrt_softplus_norm_bias_edges) &&
+                   ggml_vk_can_fuse_topk_moe(ctx, cgraph, i, TOPK_MOE_SQRT_SOFTPLUS_NORM_BIAS)) {
+            plan.num_additional_fused_ops = topk_moe_sqrt_softplus_norm_bias.size() - 1;
+            // view of argsort writes to memory
+            plan.fused_ops_write_mask |= 1 << 5;
+            plan.fused_topk_moe_mode = TOPK_MOE_SQRT_SOFTPLUS_NORM_BIAS;
+            plan.fusion_name = "TOPK_MOE_SQRT_SOFTPLUS_NORM_BIAS";
+            std::fill_n(op_srcs_fused_elementwise, plan.num_additional_fused_ops + 1, false);
+        } else if (ggml_can_fuse_subgraph(cgraph, i, topk_moe_early_softmax, { i + 3, i + 4 }) &&
+                   ggml_check_edges(cgraph, i, topk_moe_early_softmax_edges) &&
+                   ggml_vk_can_fuse_topk_moe(ctx, cgraph, i, TOPK_MOE_EARLY_SOFTMAX)) {
+            plan.num_additional_fused_ops = topk_moe_early_softmax.size() - 1;
+            // view of argsort writes to memory
+            plan.fused_ops_write_mask |= 1 << 3;
+            plan.fused_topk_moe_mode = TOPK_MOE_EARLY_SOFTMAX;
+            plan.fusion_name = "TOPK_MOE_EARLY_SOFTMAX";
+            std::fill_n(op_srcs_fused_elementwise, plan.num_additional_fused_ops + 1, false);
+        } else if (ggml_can_fuse_subgraph(cgraph, i, topk_moe_late_softmax, { i + 1, i + 5 }) &&
+                   ggml_check_edges(cgraph, i, topk_moe_late_softmax_edges) &&
+                   ggml_vk_can_fuse_topk_moe(ctx, cgraph, i, TOPK_MOE_LATE_SOFTMAX)) {
+            plan.num_additional_fused_ops = topk_moe_late_softmax.size() - 1;
+            // view of argsort writes to memory
+            plan.fused_ops_write_mask |= 1 << 1;
+            plan.fused_topk_moe_mode = TOPK_MOE_LATE_SOFTMAX;
+            plan.fusion_name = "TOPK_MOE_LATE_SOFTMAX";
+            std::fill_n(op_srcs_fused_elementwise, plan.num_additional_fused_ops + 1, false);
+        }
+        if (plan.fused_topk_moe_mode != TOPK_MOE_COUNT) {
+            // Look for an additional scale op to fuse - occurs in deepseek2 and nemotron3 nano.
+            if (ggml_can_fuse_subgraph(cgraph, i + plan.num_additional_fused_ops - 1, { GGML_OP_DIV, GGML_OP_RESHAPE, GGML_OP_SCALE }, { i + plan.num_additional_fused_ops + 1 }) ||
+                ggml_can_fuse_subgraph(cgraph, i + plan.num_additional_fused_ops, { GGML_OP_GET_ROWS, GGML_OP_SCALE }, { i + plan.num_additional_fused_ops + 1 })) {
+                plan.fused_topk_moe_scale = true;
+                plan.num_additional_fused_ops++;
+                op_srcs_fused_elementwise[plan.num_additional_fused_ops] = false;
+            }
+        }
+    }
+    GGML_ASSERT(plan.num_additional_fused_ops < (int)(sizeof(op_srcs_fused_elementwise) / sizeof(op_srcs_fused_elementwise[0])));
+    plan.fused_ops_write_mask |= 1 << plan.num_additional_fused_ops;
+
+    // Check whether fusion would overwrite src operands while they're still in use.
+    // If so, disable fusion.
+    if (plan.num_additional_fused_ops) {
+        // There are up to two output nodes - topk_moe has two.
+        uint32_t bits = plan.fused_ops_write_mask & ~(1 << plan.num_additional_fused_ops);
+        ggml_tensor *output_nodes[2] {};
+        output_nodes[0] = cgraph->nodes[i + plan.num_additional_fused_ops];
+        if (bits) {
+            int output_idx = find_first_set(bits);
+            GGML_ASSERT(bits == (1u << output_idx));
+            output_nodes[1] = cgraph->nodes[i + output_idx];
+        }
+
+        bool need_disable = false;
+
+        for (int j = 0; j < 2; ++j) {
+            ggml_tensor *dst = output_nodes[j];
+            if (!dst) {
+                continue;
+            }
+            // Loop over all srcs of all nodes in the fusion. If the src overlaps
+            // the destination and the src is not an intermediate node that's being
+            // elided, then disable fusion.
+            for (int k = 0; k <= plan.num_additional_fused_ops; ++k) {
+                for (uint32_t s = 0; s < GGML_MAX_SRC; ++s) {
+                    ggml_tensor *src = cgraph->nodes[i + k]->src[s];
+                    if (!src || src->op == GGML_OP_NONE) {
+                        continue;
+                    }
+                    if (ggml_vk_tensors_overlap(src, dst, op_srcs_fused_elementwise[k])) {
+                        bool found = false;
+                        for (int n = 0; n < k; ++n) {
+                            if (cgraph->nodes[i + n] == src) {
+                                found = true;
+                                break;
+                            }
+                        }
+                        if (!found) {
+                            need_disable = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (need_disable) {
+            plan = {};
+            plan.fused_ops_write_mask = 1;
+        }
+    }
+
+    plan.flops = ggml_vk_get_node_flops(cgraph->nodes[i]);
+    return plan;
+}
+
 static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
@@ -15739,13 +16021,27 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         submit_count++;
     };
 
+    const bool cache_plan = cgraph->uid != 0;
+    const bool reuse_plan = cache_plan && ctx->graph_plan_uid == cgraph->uid;
+    if (!reuse_plan) {
+        ctx->graph_plan_uid = 0;
+        if (cache_plan) {
+            ctx->graph_plan.resize(cgraph->n_nodes);
+        }
+    }
+
     for (int i = 0; i < cgraph->n_nodes; i++) {
         if (first_node_in_batch) {
             submit_node_idx = i;
         }
 
+        const auto node_plan = reuse_plan ? ctx->graph_plan[i] : ggml_vk_plan_node(ctx, cgraph, i);
+        if (cache_plan && !reuse_plan) {
+            ctx->graph_plan[i] = node_plan;
+        }
+
         {
-            auto node_flops = ggml_vk_get_node_flops(cgraph->nodes[i]);
+            const auto node_flops = node_plan.flops;
             total_flops += node_flops;
 
             // Flush the current batch before recording a node that would push it over the flop threshold
@@ -15762,291 +16058,17 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             batch_flops += node_flops;
         }
 
-        // op_srcs_fused_elementwise indicates whether an op's srcs all contribute to
-        // the fused result in an elementwise-way. This affects whether the memory for
-        // the src is allowed to overlap the memory for the destination.
-        // The array is sized to handle the largest fusion (asserted later).
-        bool op_srcs_fused_elementwise[13];
-
-        ctx->fused_topk_moe_mode = TOPK_MOE_COUNT;
-        ctx->fused_topk_moe_scale = false;
-        ctx->fused_topk_qsa = false;
-        ctx->fused_hc_post_gate = false;
-        ctx->fused_row_norm_clip = false;
-        ctx->fused_control_mix = false;
-        ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
-        const char *fusion_string {};
-        if (!ctx->device->disable_fusion) {
-            uint32_t num_adds = ggml_vk_fuse_multi_add(ctx, cgraph, i);
-            if (num_adds) {
-                ctx->num_additional_fused_ops = num_adds - 1;
-                fusion_string = "MULTI_ADD";
-                std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, true);
-            } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_ADD })) {
-                ctx->num_additional_fused_ops = 2;
-                fusion_string = "MUL_MAT_ADD_ADD";
-                op_srcs_fused_elementwise[0] = false;
-                op_srcs_fused_elementwise[1] = true;
-                op_srcs_fused_elementwise[2] = true;
-            } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ADD })) {
-                ctx->num_additional_fused_ops = 1;
-                fusion_string = "MUL_MAT_ADD";
-                op_srcs_fused_elementwise[0] = false;
-                op_srcs_fused_elementwise[1] = true;
-            } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_MUL_MAT_ID, GGML_OP_ADD_ID, GGML_OP_MUL })) {
-                ctx->num_additional_fused_ops = 2;
-                fusion_string = "MUL_MAT_ID_ADD_ID_MUL";
-                op_srcs_fused_elementwise[0] = false;
-                op_srcs_fused_elementwise[1] = true;
-                op_srcs_fused_elementwise[2] = true;
-            } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_MUL_MAT_ID, GGML_OP_ADD_ID })) {
-                ctx->num_additional_fused_ops = 1;
-                fusion_string = "MUL_MAT_ID_ADD_ID";
-                op_srcs_fused_elementwise[0] = false;
-                op_srcs_fused_elementwise[1] = true;
-            } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_MUL_MAT_ID, GGML_OP_MUL })) {
-                ctx->num_additional_fused_ops = 1;
-                fusion_string = "MUL_MAT_ID_MUL";
-                op_srcs_fused_elementwise[0] = false;
-                op_srcs_fused_elementwise[1] = true;
-            } else if (ggml_can_fuse_subgraph(cgraph, i, rms_norm_mul_rope_view_set_rows_pattern, { i + 4 }) &&
-                       ggml_check_edges(cgraph, i, rms_norm_mul_rope_view_set_rows_edges) &&
-                       ggml_vk_can_fuse_rms_norm_mul_rope(ctx, cgraph, i) &&
-                       ggml_vk_can_fuse_rope_set_rows(ctx, cgraph, i + 2)) {
-                ctx->num_additional_fused_ops = 4;
-                ctx->fused_rms_norm_mode = RMS_NORM_MUL_ROPE_VIEW_SET_ROWS;
-                fusion_string = "RMS_NORM_MUL_ROPE_VIEW_SET_ROWS";
-                op_srcs_fused_elementwise[0] = false;
-                op_srcs_fused_elementwise[1] = false;
-                op_srcs_fused_elementwise[2] = false;
-                op_srcs_fused_elementwise[3] = false;
-                op_srcs_fused_elementwise[4] = false;
-            } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE }) &&
-                       ggml_vk_can_fuse_rms_norm_mul_rope(ctx, cgraph, i)) {
-                ctx->num_additional_fused_ops = 2;
-                ctx->fused_rms_norm_mode = RMS_NORM_MUL_ROPE;
-                fusion_string = "RMS_NORM_MUL_ROPE";
-                // rope is approximately elementwise - whole rows are done by a single workgroup and it's row-wise
-                op_srcs_fused_elementwise[0] = false;
-                op_srcs_fused_elementwise[1] = true;
-                op_srcs_fused_elementwise[2] = true;
-            } else if (ggml_can_fuse_subgraph(cgraph, i, hc_post_gate_pattern, { i + 3 }) &&
-                       ggml_check_edges(cgraph, i, hc_post_gate_edges) &&
-                       ggml_vk_can_fuse_hc_post_gate(cgraph, i)) {
-                ctx->num_additional_fused_ops = hc_post_gate_pattern.size() - 1;
-                ctx->fused_hc_post_gate = true;
-                fusion_string = "HC_POST_GATE";
-                std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
-            } else if (ggml_can_fuse_subgraph(cgraph, i, control_mix_pattern, { i + 5 }) &&
-                       ggml_check_edges(cgraph, i, control_mix_edges) &&
-                       ggml_vk_can_fuse_control_mix(cgraph, i)) {
-                ctx->num_additional_fused_ops = control_mix_pattern.size() - 1;
-                ctx->fused_control_mix = true;
-                fusion_string = "CONTROL_MIX";
-                // element-wise: each output reads only its own element of every source
-                std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, true);
-            } else if (ggml_can_fuse_subgraph(cgraph, i, row_norm_clip_pattern, { i + 6 }) &&
-                       ggml_check_edges(cgraph, i, row_norm_clip_edges) &&
-                       ggml_vk_can_fuse_row_norm_clip(cgraph, i)) {
-                ctx->num_additional_fused_ops = row_norm_clip_pattern.size() - 1;
-                ctx->fused_row_norm_clip = true;
-                fusion_string = "ROW_NORM_CLIP";
-                // a row is reduced before it is written: x must not overlap the output
-                std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
-            } else if (ggml_vk_can_fuse(ctx, cgraph, i, rms_norm_mul_add_mul_pattern)) {
-                ctx->num_additional_fused_ops = 3;
-                ctx->fused_rms_norm_mode = RMS_NORM_MUL_ADD_MUL;
-                fusion_string = "RMS_NORM_MUL_ADD_MUL";
-                std::fill_n(op_srcs_fused_elementwise, 4, true);
-            } else if (ggml_vk_can_fuse(ctx, cgraph, i, rms_norm_mul_add_pattern)) {
-                ctx->num_additional_fused_ops = 2;
-                ctx->fused_rms_norm_mode = RMS_NORM_MUL_ADD;
-                fusion_string = "RMS_NORM_MUL_ADD";
-                std::fill_n(op_srcs_fused_elementwise, 3, true);
-            } else if (ggml_can_fuse_subgraph(cgraph, i, rms_norm_view_set_rows_pattern, { i + 2 }) &&
-                       ggml_check_edges(cgraph, i, rms_norm_view_set_rows_edges) &&
-                       ggml_vk_can_fuse_rms_norm_set_rows(ctx, cgraph, i)) {
-                ctx->num_additional_fused_ops = 2;
-                ctx->fused_rms_norm_mode = RMS_NORM_VIEW_SET_ROWS;
-                fusion_string = "RMS_NORM_VIEW_SET_ROWS";
-                std::fill_n(op_srcs_fused_elementwise, 3, false);
-            } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL })) {
-                ctx->num_additional_fused_ops = 1;
-                ctx->fused_rms_norm_mode = RMS_NORM_MUL;
-                fusion_string = "RMS_NORM_MUL";
-                // rms_norm is not elementwise, but whole rows must be consumed and the scale factor computed before
-                // they are overwritten, and one workgroup per row. So close enough.
-                op_srcs_fused_elementwise[0] = true;
-                op_srcs_fused_elementwise[1] = true;
-            } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL })) {
-                ctx->num_additional_fused_ops = 1;
-                switch (ggml_get_unary_op(cgraph->nodes[i])) {
-                    case GGML_UNARY_OP_GELU:     fusion_string = "GELU_MUL";     break;
-                    case GGML_UNARY_OP_SIGMOID:  fusion_string = "SIGMOID_MUL";  break;
-                    case GGML_UNARY_OP_SILU:     fusion_string = "SILU_MUL";     break;
-                    default:                     fusion_string = "SOFTPLUS_MUL"; break;
-                }
-                op_srcs_fused_elementwise[0] = true;
-                op_srcs_fused_elementwise[1] = true;
-            } else if (ggml_vk_can_fuse_ssm_conv(ctx, cgraph, i, 2)) {
-                ctx->num_additional_fused_ops = 2;
-                fusion_string = "SSM_CONV_BIAS_SILU";
-                // ssm_conv reads multiple input tokens per output, so it's not elementwise w.r.t. its srcs.
-                // The downstream add and silu are elementwise on the conv output.
-                op_srcs_fused_elementwise[0] = false;
-                op_srcs_fused_elementwise[1] = true;
-                op_srcs_fused_elementwise[2] = true;
-            } else if (ggml_vk_can_fuse_ssm_conv(ctx, cgraph, i, 1)) {
-                ctx->num_additional_fused_ops = 1;
-                fusion_string = "SSM_CONV_SILU";
-                op_srcs_fused_elementwise[0] = false;
-                op_srcs_fused_elementwise[1] = true;
-            } else if (ggml_can_fuse_subgraph(cgraph, i, rope_view_set_rows_pattern, { i + 2 }) &&
-                       ggml_check_edges(cgraph, i, rope_view_set_rows_edges) &&
-                       ggml_vk_can_fuse_rope_set_rows(ctx, cgraph, i)) {
-                ctx->num_additional_fused_ops = 2;
-                fusion_string = "ROPE_VIEW_SET_ROWS";
-                op_srcs_fused_elementwise[0] = false;
-                op_srcs_fused_elementwise[1] = false;
-                op_srcs_fused_elementwise[2] = false;
-            } else if (ggml_vk_can_fuse_snake(ctx, cgraph, i)) {
-                ctx->num_additional_fused_ops = 4;
-                fusion_string = "SNAKE";
-                // elementwise=true: snake.comp is safe under exact aliasing because each
-                // thread reads data_x[idx] into a register before writing data_d[idx]
-                // with a data dependency on that register. The overlap check still
-                // rejects partial overlaps (different base or size).
-                std::fill_n(op_srcs_fused_elementwise, 5, true);
-            } else if (ggml_vk_can_fuse_topk_qsa(ctx, cgraph, i)) {
-                ctx->num_additional_fused_ops = topk_qsa_pattern.size() - 1;
-                ctx->fused_topk_qsa = true;
-                fusion_string = "TOPK_QSA";
-                std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
-            } else if (ggml_can_fuse_subgraph(cgraph, i, topk_moe_early_softmax_norm, { i + 3, i + 9 }) &&
-                       ggml_check_edges(cgraph, i, topk_moe_early_softmax_norm_edges) &&
-                       ggml_vk_can_fuse_topk_moe(ctx, cgraph, i, TOPK_MOE_EARLY_SOFTMAX_NORM)) {
-                ctx->num_additional_fused_ops = topk_moe_early_softmax_norm.size() - 1;
-                // view of argsort writes to memory
-                ctx->fused_ops_write_mask |= 1 << 3;
-                ctx->fused_topk_moe_mode = TOPK_MOE_EARLY_SOFTMAX_NORM;
-                fusion_string = "TOPK_MOE_EARLY_SOFTMAX_NORM";
-                std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
-            } else if (ggml_can_fuse_subgraph(cgraph, i, topk_moe_sigmoid_norm_bias, { i + 4, i + 10 }) &&
-                       ggml_check_edges(cgraph, i, topk_moe_sigmoid_norm_bias_edges) &&
-                       ggml_vk_can_fuse_topk_moe(ctx, cgraph, i, TOPK_MOE_SIGMOID_NORM_BIAS)) {
-                ctx->num_additional_fused_ops = topk_moe_sigmoid_norm_bias.size() - 1;
-                // view of argsort writes to memory
-                ctx->fused_ops_write_mask |= 1 << 4;
-                ctx->fused_topk_moe_mode = TOPK_MOE_SIGMOID_NORM_BIAS;
-                fusion_string = "TOPK_MOE_SIGMOID_NORM_BIAS";
-                std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
-            } else if (ggml_can_fuse_subgraph(cgraph, i, topk_moe_sqrt_softplus_norm_bias, { i + 5, i + 11 }) &&
-                       ggml_check_edges(cgraph, i, topk_moe_sqrt_softplus_norm_bias_edges) &&
-                       ggml_vk_can_fuse_topk_moe(ctx, cgraph, i, TOPK_MOE_SQRT_SOFTPLUS_NORM_BIAS)) {
-                ctx->num_additional_fused_ops = topk_moe_sqrt_softplus_norm_bias.size() - 1;
-                // view of argsort writes to memory
-                ctx->fused_ops_write_mask |= 1 << 5;
-                ctx->fused_topk_moe_mode = TOPK_MOE_SQRT_SOFTPLUS_NORM_BIAS;
-                fusion_string = "TOPK_MOE_SQRT_SOFTPLUS_NORM_BIAS";
-                std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
-            } else if (ggml_can_fuse_subgraph(cgraph, i, topk_moe_early_softmax, { i + 3, i + 4 }) &&
-                       ggml_check_edges(cgraph, i, topk_moe_early_softmax_edges) &&
-                       ggml_vk_can_fuse_topk_moe(ctx, cgraph, i, TOPK_MOE_EARLY_SOFTMAX)) {
-                ctx->num_additional_fused_ops = topk_moe_early_softmax.size() - 1;
-                // view of argsort writes to memory
-                ctx->fused_ops_write_mask |= 1 << 3;
-                ctx->fused_topk_moe_mode = TOPK_MOE_EARLY_SOFTMAX;
-                fusion_string = "TOPK_MOE_EARLY_SOFTMAX";
-                std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
-            } else if (ggml_can_fuse_subgraph(cgraph, i, topk_moe_late_softmax, { i + 1, i + 5 }) &&
-                       ggml_check_edges(cgraph, i, topk_moe_late_softmax_edges) &&
-                       ggml_vk_can_fuse_topk_moe(ctx, cgraph, i, TOPK_MOE_LATE_SOFTMAX)) {
-                ctx->num_additional_fused_ops = topk_moe_late_softmax.size() - 1;
-                // view of argsort writes to memory
-                ctx->fused_ops_write_mask |= 1 << 1;
-                ctx->fused_topk_moe_mode = TOPK_MOE_LATE_SOFTMAX;
-                fusion_string = "TOPK_MOE_LATE_SOFTMAX";
-                std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
-            }
-            if (ctx->fused_topk_moe_mode != TOPK_MOE_COUNT) {
-                // Look for an additional scale op to fuse - occurs in deepseek2 and nemotron3 nano.
-                if (ggml_can_fuse_subgraph(cgraph, i + ctx->num_additional_fused_ops - 1, { GGML_OP_DIV, GGML_OP_RESHAPE, GGML_OP_SCALE }, { i + ctx->num_additional_fused_ops + 1 }) ||
-                    ggml_can_fuse_subgraph(cgraph, i + ctx->num_additional_fused_ops, { GGML_OP_GET_ROWS, GGML_OP_SCALE }, { i + ctx->num_additional_fused_ops + 1 })) {
-                    ctx->fused_topk_moe_scale = true;
-                    ctx->num_additional_fused_ops++;
-                    op_srcs_fused_elementwise[ctx->num_additional_fused_ops] = false;
-                }
-            }
-        }
-        GGML_ASSERT(ctx->num_additional_fused_ops < (int)(sizeof(op_srcs_fused_elementwise) / sizeof(op_srcs_fused_elementwise[0])));
-        ctx->fused_ops_write_mask |= 1 << ctx->num_additional_fused_ops;
-
-        // Check whether fusion would overwrite src operands while they're still in use.
-        // If so, disable fusion.
-        if (ctx->num_additional_fused_ops) {
-            // There are up to two output nodes - topk_moe has two.
-            uint32_t bits = ctx->fused_ops_write_mask & ~(1 << ctx->num_additional_fused_ops);
-            ggml_tensor *output_nodes[2] {};
-            output_nodes[0] = cgraph->nodes[i + ctx->num_additional_fused_ops];
-            if (bits) {
-                int output_idx = find_first_set(bits);
-                GGML_ASSERT(bits == (1u << output_idx));
-                output_nodes[1] = cgraph->nodes[i + output_idx];
-            }
-
-            bool need_disable = false;
-
-            for (int j = 0; j < 2; ++j) {
-                ggml_tensor *dst = output_nodes[j];
-                if (!dst) {
-                    continue;
-                }
-                // Loop over all srcs of all nodes in the fusion. If the src overlaps
-                // the destination and the src is not an intermediate node that's being
-                // elided, then disable fusion.
-                for (int k = 0; k <= ctx->num_additional_fused_ops; ++k) {
-                    for (uint32_t s = 0; s < GGML_MAX_SRC; ++s) {
-                        ggml_tensor *src = cgraph->nodes[i + k]->src[s];
-                        if (!src || src->op == GGML_OP_NONE) {
-                            continue;
-                        }
-                        if (ggml_vk_tensors_overlap(src, dst, op_srcs_fused_elementwise[k])) {
-                            bool found = false;
-                            for (int n = 0; n < k; ++n) {
-                                if (cgraph->nodes[i + n] == src) {
-                                    found = true;
-                                    break;
-                                }
-                            }
-                            if (!found) {
-                                need_disable = true;
-                            }
-                        }
-                    }
-                }
-            }
-            if (need_disable) {
-                ctx->num_additional_fused_ops = 0;
-                ctx->fused_ops_write_mask = 1;
-                ctx->fused_topk_moe_mode = TOPK_MOE_COUNT;
-                ctx->fused_topk_moe_scale = false;
-                ctx->fused_topk_qsa = false;
-                ctx->fused_hc_post_gate = false;
-                ctx->fused_row_norm_clip = false;
-                ctx->fused_control_mix = false;
-                ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
-                fusion_string = nullptr;
-            }
-        }
+        ctx->node_plan = node_plan;
+        const char * fusion_string = node_plan.fusion_name;
 
         // Signal the almost_ready fence when the graph is mostly complete (< 20% remaining)
         bool almost_ready = (cgraph->n_nodes - i) < cgraph->n_nodes / 5;
         bool submit = (submitted_nodes >= ctx->device->max_nodes_per_submit) ||
                       (flops_per_submit != 0 && batch_flops >= flops_per_submit) ||
-                      (i + ctx->num_additional_fused_ops >= last_node) ||
+                      (i + ctx->node_plan.num_additional_fused_ops >= last_node) ||
                       (almost_ready && !ctx->almost_ready_fence_pending);
 
-        bool enqueued = ggml_vk_build_graph(ctx, cgraph, i, cgraph->nodes[submit_node_idx], submit_node_idx, i + ctx->num_additional_fused_ops >= last_node, almost_ready, submit);
+        bool enqueued = ggml_vk_build_graph(ctx, cgraph, i, cgraph->nodes[submit_node_idx], submit_node_idx, i + ctx->node_plan.num_additional_fused_ops >= last_node, almost_ready, submit);
 
         if (vk_perf_logger_enabled && enqueued) {
             compute_ctx = ggml_vk_get_compute_ctx(ctx);
@@ -16059,7 +16081,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             } else {
                 // track a fusion string and number of fused ops for the current node_idx
                 ctx->query_fusion_names[i] = fusion_string;
-                ctx->query_fusion_node_count[i] = ctx->num_additional_fused_ops;
+                ctx->query_fusion_node_count[i] = ctx->node_plan.num_additional_fused_ops;
             }
         }
 
@@ -16067,9 +16089,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             if (fusion_string && ctx->device->fusion_stats_enabled.load(std::memory_order_relaxed)) {
                 std::string label = fusion_string;
                 if (cgraph->nodes[i]->op == GGML_OP_ADD) {
-                    label += "_" + std::to_string(ctx->num_additional_fused_ops + 1);
+                    label += "_" + std::to_string(ctx->node_plan.num_additional_fused_ops + 1);
                 }
-                if (ctx->fused_topk_moe_scale) {
+                if (ctx->node_plan.fused_topk_moe_scale) {
                     label += "_SCALE";
                 }
                 ggml_vk_count_fusion(ctx->device, label.c_str());
@@ -16084,11 +16106,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         }
 
         if (submit && enqueued) {
-            submit_after(submit_node_idx, i + (int)ctx->num_additional_fused_ops);
+            submit_after(submit_node_idx, i + (int)ctx->node_plan.num_additional_fused_ops);
         }
-        i += ctx->num_additional_fused_ops;
-        ctx->num_additional_fused_ops = 0;
-        ctx->fused_ops_write_mask = 0;
+        i += ctx->node_plan.num_additional_fused_ops;
+        ctx->node_plan.num_additional_fused_ops = 0;
+        ctx->node_plan.fused_ops_write_mask = 0;
     }
 
     ctx->last_total_flops = total_flops;
@@ -16140,6 +16162,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ggml_vk_synchronize(ctx);
     }
 
+    ctx->graph_plan_uid = cgraph->uid;
     return GGML_STATUS_SUCCESS;
 
     UNUSED(backend);
@@ -16190,6 +16213,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
     std::set<ggml_tensor *> used_node_set;
 
     int first_unused = 0;
+    static constexpr std::initializer_list<ggml_op> mul_mat_id_mul_pattern { GGML_OP_MUL_MAT_ID, GGML_OP_MUL };
 
     // scheduled or zero-compute nodes in [lo, hi)
     auto const &empty_or_scheduled_between = [&](int lo, int hi) -> bool {
@@ -16263,10 +16287,19 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             return keep_pattern(pattern);
         };
 
+        auto const &match_mul_mat_id_mul = [&](int start) {
+            return match_pattern(mul_mat_id_mul_pattern, start) &&
+                   graph->nodes[start + 1]->src[0] == graph->nodes[start] &&
+                   graph->nodes[start]->ne[2] == 1;
+        };
+
         if (keep_topk_moe_pattern(topk_moe_early_softmax_norm)) {
             continue;
         }
         if (keep_topk_moe_pattern(topk_moe_sigmoid_norm_bias)) {
+            continue;
+        }
+        if (keep_topk_moe_pattern(topk_moe_sigmoid_norm_bias_eps)) {
             continue;
         }
         if (keep_topk_moe_pattern(topk_moe_sqrt_softplus_norm_bias)) {
@@ -16315,6 +16348,11 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             keep_pattern(control_mix_pattern);
             continue;
         }
+        if (match_mul_mat_id_mul(first_unused)) {
+            add_pattern_alloc_deps(mul_mat_id_mul_pattern, first_unused + 1);
+            keep_pattern(mul_mat_id_mul_pattern);
+            continue;
+        }
 
         // First, grab the next unused node.
         current_set.push_back(first_unused);
@@ -16352,8 +16390,10 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 }
                 return false;
             };
-            if (match_pattern(topk_moe_early_softmax_norm, j) ||
+            if (match_mul_mat_id_mul(j) ||
+                match_pattern(topk_moe_early_softmax_norm, j) ||
                 match_pattern(topk_moe_sigmoid_norm_bias, j) ||
+                match_pattern(topk_moe_sigmoid_norm_bias_eps, j) ||
                 match_pattern(topk_moe_sqrt_softplus_norm_bias, j) ||
                 match_pattern(topk_moe_early_softmax, j) ||
                 match_pattern(topk_moe_late_softmax, j) ||

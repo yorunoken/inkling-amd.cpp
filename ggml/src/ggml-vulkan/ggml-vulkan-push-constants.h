@@ -557,6 +557,7 @@ struct vk_op_topk_moe_push_constants {
     uint32_t with_norm;
     float output_scale;
     float output_bias;
+    float sum_bias;   // added to the weight sum before the clamp (an eps instead of a clamp)
 };
 
 struct vk_op_add_id_push_constants {
