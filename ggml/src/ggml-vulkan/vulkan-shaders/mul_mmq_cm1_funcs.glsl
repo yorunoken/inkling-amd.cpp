@@ -4,6 +4,17 @@
 //   block_a_load()           — load from global memory into a block_a_prefetch
 //   block_a_to_shmem()       — unpack and write to shared memory
 
+#if defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ2_S)
+// grid bytes with the signs set in the low 4 bits of sign applied, as int8
+uint32_t iq_signed4(const uint32_t grid, const uint sign) {
+    // 0xFF per negative byte: value -> ~value + 1
+    const uint32_t m = (((sign >> 0) & 1u) * 0x000000FFu) | (((sign >> 1) & 1u) * 0x0000FF00u) |
+                       (((sign >> 2) & 1u) * 0x00FF0000u) | (((sign >> 3) & 1u) * 0xFF000000u);
+    return pack32(i8vec4(unpack8(int32_t((grid ^ m))) + i8vec4(unpack8(int32_t(m & 0x01010101u)))));
+}
+
+#endif
+
 #if defined(DATA_A_Q4_0)
 
 struct block_a_prefetch {
@@ -458,6 +469,77 @@ void block_a_to_shmem(block_a_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
         float d = float(data_a_packed16[ib_k].d);
         buf_a_d[(ks * KSCALES    ) * BM + buf_ib] = in_bounds ? d * float(int(sc.x) - 32) : 0.0f;
         buf_a_d[(ks * KSCALES + 1) * BM + buf_ib] = in_bounds ? d * float(int(sc.y) - 32) : 0.0f;
+    }
+}
+
+#elif defined(DATA_A_IQ3_XXS)
+
+// 256-value superblocks of 8 groups of 32; a thread handles the 8 values of group part loadr:
+// two 4-value grid entries (values 0..62) and 7 sign bits (the 8th is their parity). One scale per 32.
+struct block_a_prefetch {
+    uint32_t grid_idx; // the two grid indices, low bytes
+    uint32_t aux;      // 4 x 7 sign bits, 4-bit scale on top
+    float16_t d;
+};
+
+block_a_prefetch block_a_load(uint ib, uint loadr) {
+    block_a_prefetch blk;
+    const uint ib_k = ib / 8;
+    const uint ib32 = ib % 8;
+    blk.grid_idx = uint32_t(data_a_packed16[ib_k].qs[4 * ib32 + loadr]);
+    blk.aux = pack32(u16vec2(data_a_packed16[ib_k].qs[QUANT_K_IQ3_XXS / 8 + 2 * ib32],
+                             data_a_packed16[ib_k].qs[QUANT_K_IQ3_XXS / 8 + 2 * ib32 + 1]));
+    blk.d = data_a_packed16[ib_k].d;
+    return blk;
+}
+
+void block_a_to_shmem(block_a_prefetch blk, uint buf_ib, uint ks, uint loadr, bool in_bounds) {
+    const uint sign7 = bitfieldExtract(blk.aux, 7 * int(loadr), 7);
+    const uint sign = sign7 | (bitCount(sign7) << 7);
+    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2    ] = iq_signed4(iq3xxs_grid[blk.grid_idx & 0xFFu], sign);
+    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2 + 1] = iq_signed4(iq3xxs_grid[blk.grid_idx >> 8], sign >> 4);
+
+    if (loadr == 0) {
+        buf_a_d[ks * BM + buf_ib] = in_bounds ? float(blk.d) * 0.5 * (0.5 + float(blk.aux >> 28)) : 0.0f;
+    }
+}
+
+#elif defined(DATA_A_IQ2_S)
+
+// 256-value superblocks of 8 groups of 32; a thread handles the 8 values of group part loadr: one 10-bit
+// 8-value grid entry (values 8, 25, 43) and a sign byte. Two scales per 32, one per 16 values.
+struct block_a_prefetch {
+    uint32_t qs;    // grid index low byte | sign byte << 8 | qh byte << 16
+    uint ib;
+};
+
+block_a_prefetch block_a_load(uint ib, uint loadr) {
+    block_a_prefetch blk;
+    const uint ib_k = ib / 8;
+    const uint ib32 = ib % 8;
+    const uint ib8 = ib32 * 4 + loadr;
+    blk.qs = uint32_t(data_a[ib_k].qs[ib8]) | (uint32_t(data_a[ib_k].qs[QUANT_K_IQ2_S / 8 + ib8]) << 8) |
+             (uint32_t(data_a[ib_k].qh[ib32]) << 16);
+    blk.ib = ib;
+    return blk;
+}
+
+void block_a_to_shmem(block_a_prefetch blk, uint buf_ib, uint ks, uint loadr, bool in_bounds) {
+    const uint qh = blk.qs >> 16;
+    const uint idx = (blk.qs & 0xFFu) | ((qh << (8 - 2 * loadr)) & 0x300u);
+    const uint sign = (blk.qs >> 8) & 0xFFu;
+    // from the constant array: the 8 KB shared copy costs more occupancy than it saves (13.3 vs 12.5 TFLOPS)
+    const uvec2 grid = iq2s_grid_const[idx];
+    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2    ] = iq_signed4(grid.x, sign);
+    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2 + 1] = iq_signed4(grid.y, sign >> 4);
+
+    if (loadr == 0) {
+        const uint ib_k = blk.ib / 8;
+        const uint ib32 = blk.ib % 8;
+        const float d = float(data_a[ib_k].d) * 0.25;
+        const uint sc = uint(data_a[ib_k].scales[ib32]);
+        buf_a_d[(ks * KSCALES    ) * BM + buf_ib] = in_bounds ? d * (0.5 + float(sc & 0xFu)) : 0.0f;
+        buf_a_d[(ks * KSCALES + 1) * BM + buf_ib] = in_bounds ? d * (0.5 + float(sc >> 4)) : 0.0f;
     }
 }
 

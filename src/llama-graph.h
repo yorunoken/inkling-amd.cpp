@@ -819,8 +819,9 @@ public:
     ggml_tensor * self_rel_pos_dev[2] = { nullptr, nullptr };
     ggml_tensor * self_kq_mask_dev[2] = { nullptr, nullptr };
 
-    // [base, swa] K/V cells of the banded attention, 0 = dense
+    // [base, swa] K/V cells of the banded attention, 0 = dense, and the cell of the oldest position of a wrapped ring
     uint32_t n_kv_banded[2] = { 0, 0 };
+    uint32_t kv_rot[2]      = { 0, 0 };
     bool     banded         = false;
 
     const uint32_t extent;
@@ -1209,7 +1210,8 @@ struct llm_graph_context {
               ggml_tensor * cur, // ggml_tensor * b
               ggml_tensor * ids,
               ggml_tensor * slots  = nullptr,
-                     bool   cached = true) const;
+                     bool   cached = true,
+                     bool   apply_w_scale = true) const;
 
     // rescale `cur` (the src1 of a matmul) by a power of two, computed from its maximum absolute
     // keep both individual values and Q8 activation block sums within F16 range

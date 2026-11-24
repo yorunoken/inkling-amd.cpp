@@ -1310,7 +1310,10 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     return result;
 }
 
-uint32_t llama_kv_cache::get_n_kv_pos_contiguous(const slot_info & sinfo, const llama_ubatch & ubatch) const {
+uint32_t llama_kv_cache::get_n_kv_pos_contiguous(const slot_info & sinfo, const llama_ubatch & ubatch, uint32_t * kv_rot) const {
+    if (kv_rot) {
+        *kv_rot = 0;
+    }
     if (sinfo.n_stream() != 1 || ubatch.n_seqs_unq != 1 || ubatch.n_tokens == 0 ||
         ubatch.pos == nullptr || ubatch.n_seq_id == nullptr ||
         ubatch.seq_id == nullptr || ubatch.seq_id[0] == nullptr) {
@@ -1329,21 +1332,46 @@ uint32_t llama_kv_cache::get_n_kv_pos_contiguous(const slot_info & sinfo, const 
 
     const auto & cells = v_cells[stream];
     const llama_pos pos_max = cells.seq_pos_max(seq_id);
+    const uint32_t  n_cells = cells.size();
 
-    if (pos_max < 0 || pos_max >= (llama_pos) cells.size()) {
+    if (pos_max < 0 || ((uint32_t) pos_max + 1 < ubatch.n_tokens)) {
         return 0;
     }
 
     // the banded op aligns Q to the tail of K: the ubatch must be that monotonic tail, else dense bias
-    if ((uint32_t) pos_max + 1 < ubatch.n_tokens) {
-        return 0;
-    }
     const llama_pos pos_start = pos_max + 1 - ubatch.n_tokens;
     for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
         if (ubatch.pos[i] != pos_start + (llama_pos) i ||
             ubatch.n_seq_id[i] < 1 || ubatch.seq_id[i] == nullptr || ubatch.seq_id[i][0] != seq_id) {
             return 0;
         }
+    }
+
+    if (pos_max >= (llama_pos) n_cells) {
+        // a wrapped ring (the SWA cache past its size): every cell holds the sequence, positions
+        // pos_max - n_cells + 1 .. pos_max in cell order from the oldest one, cell r
+        if (!kv_rot) {
+            return 0;
+        }
+        const llama_pos pos_first = pos_max + 1 - (llama_pos) n_cells;
+        uint32_t r = n_cells;
+        for (uint32_t i = 0; i < n_cells; ++i) {
+            if (!cells.is_empty(i) && cells.pos_get(i) == pos_first) {
+                r = i;
+                break;
+            }
+        }
+        if (r == n_cells) {
+            return 0;
+        }
+        for (uint32_t i = 0; i < n_cells; ++i) {
+            const uint32_t c = (r + i) % n_cells;
+            if (cells.is_empty(c) || cells.pos_get(c) != pos_first + (llama_pos) i || !cells.seq_has(c, seq_id)) {
+                return 0;
+            }
+        }
+        *kv_rot = r;
+        return n_cells;
     }
 
     // the sequence must be one run of cells c0 + pos, pos = 0..pos_max; the cells before c0 hold other sequences
@@ -3144,7 +3172,10 @@ uint32_t llama_kv_cache_context::get_size() const {
     return kv->get_size();
 }
 
-uint32_t llama_kv_cache_context::get_n_kv_pos_contiguous() const {
+uint32_t llama_kv_cache_context::get_n_kv_pos_contiguous(uint32_t * kv_rot) const {
+    if (kv_rot) {
+        *kv_rot = 0;
+    }
     if (ubatches.empty() || sinfos.empty() || i_cur >= ubatches.size() || i_cur >= sinfos.size()) {
         // reserve the banded path; the dense fallback is unallocatable at large n_ctx
         if (kv != nullptr && lctx == nullptr && kv->get_n_stream() == 1) {
@@ -3153,8 +3184,15 @@ uint32_t llama_kv_cache_context::get_n_kv_pos_contiguous() const {
         return 0;
     }
 
-    const uint32_t result = kv->get_n_kv_pos_contiguous(sinfos[i_cur], ubatches[i_cur]);
-    return result <= (uint32_t) n_kv ? result : 0;
+    uint32_t rot = 0;
+    const uint32_t result = kv->get_n_kv_pos_contiguous(sinfos[i_cur], ubatches[i_cur], kv_rot ? &rot : nullptr);
+    if (result > (uint32_t) n_kv || (rot && result != (uint32_t) n_kv)) {
+        return 0;
+    }
+    if (kv_rot) {
+        *kv_rot = rot;
+    }
+    return result;
 }
 
 uint32_t llama_kv_cache_context::get_n_kv_rows() const {

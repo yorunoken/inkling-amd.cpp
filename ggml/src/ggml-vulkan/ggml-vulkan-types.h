@@ -450,10 +450,11 @@ struct vk_fa_pipeline_state {
     uint32_t limit_occupancy_shmem;
     ggml_type k_type;
     ggml_type v_type;
+    uint32_t rel_extent; // GGML_OP_FLASH_ATTN_EXT_BANDED band width, 0 for plain FA
 
     bool operator<(const vk_fa_pipeline_state &b) const {
-        return std::tie(HSK, HSV, Br, Bc, D_split, row_split, shmem_staging, path, workgroup_size, subgroup_size, aligned, f32acc, flags, limit_occupancy_shmem, k_type, v_type) <
-               std::tie(b.HSK, b.HSV, b.Br, b.Bc, b.D_split, b.row_split, b.shmem_staging, b.path, b.workgroup_size, b.subgroup_size, b.aligned, b.f32acc, b.flags, b.limit_occupancy_shmem, b.k_type, b.v_type);
+        return std::tie(HSK, HSV, Br, Bc, D_split, row_split, shmem_staging, path, workgroup_size, subgroup_size, aligned, f32acc, flags, limit_occupancy_shmem, k_type, v_type, rel_extent) <
+               std::tie(b.HSK, b.HSV, b.Br, b.Bc, b.D_split, b.row_split, b.shmem_staging, b.path, b.workgroup_size, b.subgroup_size, b.aligned, b.f32acc, b.flags, b.limit_occupancy_shmem, b.k_type, b.v_type, b.rel_extent);
     }
 };
 
@@ -606,6 +607,18 @@ static constexpr std::initializer_list<std::array<int, 3>> row_norm_clip_edges {
     { 4, 1, 3 }, // div->src[1]      == scale (div->src[0] is the limit)
     { 5, 0, 4 }, // clamp->src[0]    == div
     { 6, 1, 5 }, // mul->src[1]      == clamp (mul->src[0] is x)
+};
+
+// (cur - tanh(f)*cur) + tanh(g)*msg: Inkling 2's loop controller, with the f and g matmuls and msg made beforehand
+static constexpr std::initializer_list<ggml_op> control_mix_pattern {
+    GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_SUB, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
+
+static constexpr std::initializer_list<std::array<int, 3>> control_mix_edges {
+    { 1, 0, 0 }, // mul_f->src[0] == tanh(f) (mul_f->src[1] is cur)
+    { 2, 1, 1 }, // sub->src[1]   == mul_f   (sub->src[0] is cur)
+    { 4, 0, 3 }, // mul_g->src[0] == tanh(g) (mul_g->src[1] is msg)
+    { 5, 0, 2 }, // add->src[0]   == sub
+    { 5, 1, 4 }, // add->src[1]   == mul_g
 };
 
 static constexpr std::initializer_list<std::array<int, 3>> topk_moe_early_softmax_norm_edges {
@@ -1007,6 +1020,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_dsv4_hc_post_f32;
     vk_pipeline pipeline_dsv4_hc_post_nocomb_f32;
     vk_pipeline pipeline_row_norm_clip_f32;
+    vk_pipeline pipeline_control_mix_f32;
     vk_pipeline pipeline_top_k_mask_f16;
     vk_pipeline pipeline_top_k_mask_f32;
     std::map<vk_solve_tri_pipeline_state, vk_pipeline> pipeline_solve_tri_f32;
@@ -1383,6 +1397,7 @@ struct ggml_backend_vk_context {
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
     bool fused_row_norm_clip {};
+    bool fused_control_mix {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
 
     // for GGML_VK_PERF_LOGGER

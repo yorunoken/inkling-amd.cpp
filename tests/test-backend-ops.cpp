@@ -2447,6 +2447,73 @@ struct test_swiglu_oai : public test_case {
     }
 };
 
+// GGML_GLU_OP_SITU (Inkling 2 experts)
+struct test_situ : public test_case {
+    const ggml_type type;
+    const std::array<int64_t, 4> ne_a;
+    int v; // view (1 : non-contiguous a)
+    float beta;
+    float lb;
+
+    std::string vars() override {
+        return VARS_TO_STR5(type, ne_a, v, beta, lb);
+    }
+
+    test_situ(ggml_type type = GGML_TYPE_F32,
+                    std::array<int64_t, 4> ne_a = {128, 2, 2, 2},
+                    int v = 0,
+                    float beta = 4.0f,
+                    float lb = 25.0f)
+        : type(type), ne_a(ne_a), v(v), beta(beta), lb(lb) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a;
+        ggml_tensor * b;
+        if (v & 1) {
+            auto ne = ne_a; ne[0] *= 3;
+            a = ggml_new_tensor(ctx, type, 4, ne.data());
+            ggml_set_param(a);
+            ggml_set_name(a, "a");
+
+            a = ggml_view_4d(ctx, a, ne_a[0], ne_a[1], ne_a[2], ne_a[3], a->nb[1], a->nb[2], a->nb[3], 0);
+            ggml_set_name(a, "view_of_a");
+
+            b = ggml_new_tensor(ctx, type, 4, ne.data());
+            ggml_set_param(b);
+            ggml_set_name(b, "b");
+
+            b = ggml_view_4d(ctx, b, ne_a[0], ne_a[1], ne_a[2], ne_a[3], b->nb[1], b->nb[2], b->nb[3], 0);
+            ggml_set_name(a, "view_of_b");
+        } else {
+            a = ggml_new_tensor(ctx, type, 4, ne_a.data());
+            ggml_set_param(a);
+            ggml_set_name(a, "a");
+
+            b = ggml_new_tensor(ctx, type, 4, ne_a.data());
+            ggml_set_param(b);
+            ggml_set_name(b, "b");
+        }
+
+        ggml_tensor * out = ggml_situ_split(ctx, a, b, beta, lb);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            // test extended range of values to check for NaNs in GELU
+            init_tensor_uniform(t, -150.f, 150.f);
+        }
+    }
+
+    double max_nmse_err() override {
+        // F16 epsilon ~ 9.7e-4: relax tolerance vs the F32 default to absorb the
+        // natural roundoff drift from the exp()/clamp() chain computed in F16.
+        return type == GGML_TYPE_F16 ? 5e-6 : 1e-7;
+    }
+};
+
 struct test_swiglu_clamp : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne_a;
@@ -10146,14 +10213,17 @@ struct test_flash_attn_ext_banded : public test_case {
     const ggml_type kv_type;
     const ggml_type rel_type;
     const bool strided;
+    const int64_t kv_rot; // K/V as a full ring buffer whose oldest row is kv_rot
 
     std::string vars() override {
-        return VARS_TO_STR10(d, n_head, n_head_kv, n_q, n_kv, rel_extent, mask_kind, kv_type, rel_type, strided);
+        std::string s = VARS_TO_STR10(d, n_head, n_head_kv, n_q, n_kv, rel_extent, mask_kind, kv_type, rel_type, strided);
+        return kv_rot ? s + ",kv_rot=" + std::to_string(kv_rot) : s;
     }
 
     double max_nmse_err() override {
         if (kv_type == GGML_TYPE_F32 && rel_type == GGML_TYPE_F32) {
-            return 2e-6;
+            // Vulkan's FA keeps Q in f16 even for f32 K/V: 2.0-2.1e-6 on random data, CUDA / CPU stay below 2e-6
+            return 1e-5;
         }
         return n_kv > 8192 ? 1e-3 : 5e-4;
     }
@@ -10166,9 +10236,9 @@ struct test_flash_attn_ext_banded : public test_case {
     test_flash_attn_ext_banded(
             int64_t d, int64_t n_head, int64_t n_head_kv,
             int64_t n_q, int64_t n_kv, int64_t rel_extent,
-            int mask_kind, ggml_type kv_type, ggml_type rel_type, bool strided = false)
+            int mask_kind, ggml_type kv_type, ggml_type rel_type, bool strided = false, int64_t kv_rot = 0)
         : d(d), n_head(n_head), n_head_kv(n_head_kv), n_q(n_q), n_kv(n_kv),
-          rel_extent(rel_extent), mask_kind(mask_kind), kv_type(kv_type), rel_type(rel_type), strided(strided) {}
+          rel_extent(rel_extent), mask_kind(mask_kind), kv_type(kv_type), rel_type(rel_type), strided(strided), kv_rot(kv_rot) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d, n_q, n_head, 1);
@@ -10199,6 +10269,9 @@ struct test_flash_attn_ext_banded : public test_case {
         }
 
         ggml_tensor * out = ggml_flash_attn_ext_banded(ctx, q, k, v, m, r, 1.0f/float(d), rel_extent);
+        if (kv_rot) {
+            ggml_flash_attn_ext_banded_set_kv_rot(out, kv_rot);
+        }
         ggml_prec_set_acc(out, GGML_PREC_F32);
         ggml_set_name(out, "out");
         return out;
@@ -10210,7 +10283,7 @@ struct test_flash_attn_ext_banded : public test_case {
                 std::vector<ggml_fp16_t> data(n_q*n_kv);
                 for (int64_t iq = 0; iq < n_q; ++iq) {
                     for (int64_t ik = 0; ik < n_kv; ++ik) {
-                        const int64_t rel_dist = iq + (n_kv - n_q) - ik;
+                        const int64_t rel_dist = iq + (n_kv - n_q) - (ik + n_kv - kv_rot) % n_kv;
                         const bool visible = rel_dist >= 0 && (mask_kind == 1 || rel_dist < rel_extent);
                         data[iq*n_kv + ik] = ggml_fp32_to_fp16(visible ? 0.0f : -INFINITY);
                     }
@@ -10233,8 +10306,8 @@ struct test_flash_attn_ext_banded_sinks : public test_flash_attn_ext_banded {
     }
 
     test_flash_attn_ext_banded_sinks(int64_t d, int64_t n_head, int64_t n_head_kv, int64_t n_q, int64_t n_kv, int64_t rel_extent,
-            int mask_kind, ggml_type kv_type, ggml_type rel_type, int sinks, bool strided = false)
-        : test_flash_attn_ext_banded(d, n_head, n_head_kv, n_q, n_kv, rel_extent, mask_kind, kv_type, rel_type, strided), sinks(sinks) {}
+            int mask_kind, ggml_type kv_type, ggml_type rel_type, int sinks, bool strided = false, int64_t kv_rot = 0)
+        : test_flash_attn_ext_banded(d, n_head, n_head_kv, n_q, n_kv, rel_extent, mask_kind, kv_type, rel_type, strided, kv_rot), sinks(sinks) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * out = test_flash_attn_ext_banded::build_graph(ctx);
@@ -11975,7 +12048,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
         for (int v : {0, 1}) {
             for (int op = 0; op < GGML_GLU_OP_COUNT; op++) {
-                if (op == GGML_GLU_OP_SWIGLU_OAI || op == GGML_GLU_OP_SWIGLU_CLAMP) {
+                if (op == GGML_GLU_OP_SWIGLU_OAI || op == GGML_GLU_OP_SWIGLU_CLAMP || op == GGML_GLU_OP_SITU) {
                     continue;
                 }
 
@@ -11986,6 +12059,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
                 test_cases.emplace_back(new test_glu_split((ggml_glu_op) op, type, { 128, 2, 2, 2 }, v));
                 test_cases.emplace_back(new test_glu_split((ggml_glu_op) op, type, { 5, 7, 11, 13 }, v));
+            }
+        }
+    }
+
+    for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16}) {
+        for (int v : {0, 1}) {
+            for (float lb : {0.0f, 25.0f}) {
+                test_cases.emplace_back(new test_situ(type, { 128, 2, 2, 2 }, v, 4.0f, lb));
+                test_cases.emplace_back(new test_situ(type, { 1152, 8, 33, 1 }, v, 4.0f, lb));
             }
         }
     }
@@ -14726,6 +14808,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext_banded(128, 8, 1, 512, 17024, 1024, 1, GGML_TYPE_F16, GGML_TYPE_F32));
     test_cases.emplace_back(new test_flash_attn_ext_banded(128, 8, 1,   1, 17024, 1024, 1, GGML_TYPE_F16, GGML_TYPE_F32));
     test_cases.emplace_back(new test_flash_attn_ext_banded(128, 8, 1, 512, 32768, 1024, 1, GGML_TYPE_F16, GGML_TYPE_F32));
+    // Inkling-2-Mini shapes: 24 heads over 8 KV heads, banded prefill from 33 query rows up
+    for (ggml_type kv_type : { GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1 }) {
+        for (int64_t n_q : { 33, 64, 512 }) {
+            test_cases.emplace_back(new test_flash_attn_ext_banded_sinks(128, 24, 8, n_q, 1024 + n_q, 1024, 1, kv_type, GGML_TYPE_F32, 2));
+            test_cases.emplace_back(new test_flash_attn_ext_banded_sinks(128, 24, 8, n_q, 8192 + n_q, 1024, 1, kv_type, GGML_TYPE_F32, 2));
+            // the wrapped SWA ring: window 1024 plus the ubatch, rotated by a ubatch or by an odd amount
+            for (int64_t rot : { n_q, (int64_t) 333 }) {
+                test_cases.emplace_back(new test_flash_attn_ext_banded_sinks(128, 24, 8, n_q, 1536, 1024, 2, kv_type, GGML_TYPE_F32, 2, false, rot));
+            }
+        }
+    }
+    for (int64_t rot : { 1, 7, 99 }) {
+        test_cases.emplace_back(new test_flash_attn_ext_banded(64, 4, 1,  1, 100, 16, 2, GGML_TYPE_F32, GGML_TYPE_F32, false, rot));
+        test_cases.emplace_back(new test_flash_attn_ext_banded(64, 4, 1, 40, 100, 16, 2, GGML_TYPE_F16, GGML_TYPE_F32, false, rot));
+    }
 
     // mask broadcast over Q heads and batches
     for (bool sinks : { false, true }) {
@@ -15488,6 +15585,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         // smaller MoE shape, cheap enough to set up on slow hosts
         for (int bs : {1, 32, 128, 512}) {
             test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 64, 8, false, 512, bs, 1024));
+        }
+    }
+
+    // Inkling-2-Mini experts: 128 experts, 8 used, gate+up 2304 -> 2304 and down 1152 -> 2304, prefill ubatches
+    for (ggml_type type_a : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_IQ4_NL,
+                             GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_XXS, GGML_TYPE_NVFP4}) {
+        for (int bs : {512, 2048}) {
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, false, 2304, bs, 2304));
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, false, 2304, bs, 1152));
         }
     }
 

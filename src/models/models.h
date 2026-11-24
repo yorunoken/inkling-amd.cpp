@@ -2632,8 +2632,7 @@ struct llama_model_inkling2 : public llama_model_base {
 
         // the normalized block stacks of mix(), per block list
         struct block_stack {
-            ggml_tensor * states   = nullptr;
-            ggml_tensor * states_t = nullptr;
+            ggml_tensor * states = nullptr;
         };
         std::map<std::pair<ggml_backend_dev_t, std::vector<ggml_tensor *>>, block_stack> block_stacks;
         // the rows of each mix, the stack of its blocks and its current input last

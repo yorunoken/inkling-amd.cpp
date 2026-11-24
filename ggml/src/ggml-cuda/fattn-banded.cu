@@ -914,6 +914,10 @@ bool ggml_cuda_flash_attn_ext_banded_supported(int device, const ggml_tensor * d
     if (dst->op != GGML_OP_FLASH_ATTN_EXT_BANDED) {
         return false;
     }
+    // a rotated (ring buffer) K/V is not implemented here
+    if (ggml_get_op_params_i32(dst, 5) != 0) {
+        return false;
+    }
 
     // quantized K/V are read as F16: check the op with F16 K/V of the same shape
     if (dst->src[1] && dst->src[2] &&

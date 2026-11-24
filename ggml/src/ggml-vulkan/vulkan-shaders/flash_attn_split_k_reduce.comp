@@ -78,7 +78,8 @@ void main() {
 
     float sink;
     if (p.sinks != 0) {
-        sink = data_s[n];
+        // 1: one sink per head, 2: one per head and query row (i2)
+        sink = data_s[p.sinks == 2 ? n + p.ne1 * i2 : n];
 
         float ms = 1.0f;
         float vs = 1.0f;

@@ -1533,8 +1533,9 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
     res &= self_rel_pos_swa->ne[1] == params.ubatch.n_tokens;
 
     if (banded) {
-        res &= attn_ctx->get_base()->get_n_kv_pos_contiguous() == n_kv_banded[0];
-        res &= attn_ctx->get_swa()->get_n_kv_pos_contiguous()  == n_kv_banded[1];
+        uint32_t rot[2];
+        res &= attn_ctx->get_base()->get_n_kv_pos_contiguous(&rot[0]) == n_kv_banded[0] && rot[0] == kv_rot[0];
+        res &= attn_ctx->get_swa()->get_n_kv_pos_contiguous(&rot[1])  == n_kv_banded[1] && rot[1] == kv_rot[1];
     }
 
     res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
@@ -1959,8 +1960,9 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
           ggml_tensor * cur, // ggml_tensor * b
           ggml_tensor * ids,
           ggml_tensor * slots,
-                 bool   cached) const {
-    ggml_tensor * w_s = model.get_w_scale(w);
+                 bool   cached,
+                 bool   apply_w_scale) const {
+    ggml_tensor * w_s = apply_w_scale ? model.get_w_scale(w) : nullptr;
 
     // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
@@ -2422,6 +2424,17 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     const int64_t n_tokens = cur->ne[1];
     const bool weight_before_ffn = arch == LLM_ARCH_LLAMA4; // for llama4, we apply the sigmoid-ed weights before the FFN
 
+    // whether the device of layer il runs op (a probe, not added to the graph)
+    auto moe_dev_supports = [&](ggml_tensor * op) {
+        ggml_backend_dev_t dev = il >= 0 ? model.dev_layer(il) : nullptr;
+        return dev != nullptr && ggml_backend_dev_supports_op(dev, op);
+    };
+
+    // Inkling 2: the per-expert down scale joins the router weights, and one outer product over the experts weighs
+    // and sums them, instead of two full-size muls and an add per expert
+    const bool fold_down = !weight_before_ffn && !down_exps_b && !post_exp_norm &&
+        (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP);
+
     ggml_tensor * logits = nullptr;
 
     if (probs_in == nullptr) {
@@ -2677,12 +2690,18 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     const float beta = hparams.situ_beta;
                     const float lb   = hparams.situ_linear_beta;
 
-                    ggml_tensor * act = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f/beta)), beta);
-                    act = ggml_mul(ctx0, act, ggml_sigmoid(ctx0, cur));
-                    if (lb > 0.0f) {
-                        up = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, up, 1.0f/lb)), lb);
+                    // one pass where the layer's device has the fused op, else the 9 elementwise ops
+                    ggml_tensor * fused = ggml_situ_split(ctx0, cur, up, beta, lb);
+                    if (moe_dev_supports(fused)) {
+                        cur = fused;
+                    } else {
+                        ggml_tensor * act = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f/beta)), beta);
+                        act = ggml_mul(ctx0, act, ggml_sigmoid(ctx0, cur));
+                        if (lb > 0.0f) {
+                            up = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, up, 1.0f/lb)), lb);
+                        }
+                        cur = ggml_mul(ctx0, act, up);
                     }
-                    cur = ggml_mul(ctx0, act, up);
                     cb(cur, "ffn_moe_situ", il);
                 } break;
             case LLM_FFN_GELU:
@@ -2733,7 +2752,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             cur = amax_src1.res;
         }
 
-        ggml_tensor * experts = build_lora_mm_id(down_exps, cur, ids, mm_ids, cached); // [n_embd, n_expert_used, n_tokens]
+        ggml_tensor * experts = build_lora_mm_id(down_exps, cur, ids, mm_ids, cached, !fold_down); // [n_embd, n_expert_used, n_tokens]
         //ggml_prec_set_src(experts, GGML_PREC_BF16, 1); // (see TODO above)
         cb(experts, "ffn_moe_down", il);
 
@@ -2763,7 +2782,23 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(experts, "ffn_moe_post_exp_norm", il);
     }
 
-    if (!weight_before_ffn) {
+    if (fold_down) {
+        ggml_tensor * w = weights; // [1, n_expert_used, n_tokens]
+        if (ggml_tensor * w_s = model.get_w_scale(down_exps)) {
+            ggml_tensor * s = ggml_reshape_3d(ctx0, w_s, 1, w_s->ne[0], 1);
+            s = ggml_get_rows(ctx0, ggml_repeat_4d(ctx0, s, 1, w_s->ne[0], n_tokens, 1), selected_experts);
+            w = ggml_mul(ctx0, w, s);
+        }
+        ggml_tensor * moe_out = ggml_out_prod(ctx0, experts, w); // [n_embd, 1, n_tokens]
+        if (moe_dev_supports(moe_out)) {
+            moe_out = ggml_reshape_2d(ctx0, moe_out, n_embd, n_tokens);
+            cb(moe_out, "ffn_moe_out", il);
+            return moe_out;
+        }
+        // no outer product on this device: the scale and weights as one small factor
+        experts = ggml_mul(ctx0, experts, w);
+        cb(experts, "ffn_moe_weighted", il);
+    } else if (!weight_before_ffn) {
         experts = ggml_mul(ctx0, experts, weights);
         cb(experts, "ffn_moe_weighted", il);
     }

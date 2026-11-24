@@ -490,6 +490,7 @@ extern "C" {
         GGML_GLU_OP_GEGLU_ERF,
         GGML_GLU_OP_GEGLU_QUICK,
         GGML_GLU_OP_SWIGLU_CLAMP,
+        GGML_GLU_OP_SITU,
 
         GGML_GLU_OP_COUNT,
     };
@@ -1229,6 +1230,14 @@ extern "C" {
             struct ggml_tensor  * a,
             struct ggml_tensor  * b,
             float                 limit);
+
+    // situ(a, b) = beta*tanh(a/beta)*sigmoid(a) * (lb > 0 ? lb*tanh(b/lb) : b)
+    GGML_API struct ggml_tensor * ggml_situ_split(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            float                 beta,
+            float                 lb);
 
     // normalize along rows
     GGML_API struct ggml_tensor * ggml_norm(
@@ -2281,6 +2290,8 @@ extern "C" {
     // flash attention with an additive banded relative-position bias, applied after scale, no dense bias tensor:
     //   rel_logits: [rel_extent, n_head, n_batch, ne3]; rel_dist = q_idx + (n_kv - n_batch) - kv_idx
     //   score += rel_logits[rel_dist, head, q_idx, batch] iff 0 <= rel_dist < rel_extent
+    // with a K/V rotation (ggml_flash_attn_ext_banded_set_kv_rot), kv_idx is (k row - kv_rot) mod n_kv: a full ring
+    // buffer whose oldest row is kv_rot
     GGML_API struct ggml_tensor * ggml_flash_attn_ext_banded(
             struct ggml_context * ctx,
             struct ggml_tensor  * q,
@@ -2314,6 +2325,11 @@ extern "C" {
 
     // Use finite mask entries as a sparse K/V set. Set 0 to disable.
     // n_kv_max must bound the number of finite entries in every mask row.
+    // banded only: K/V row kv_rot holds the oldest position of a ring buffer, 0 <= kv_rot < n_kv
+    GGML_API void ggml_flash_attn_ext_banded_set_kv_rot(
+            struct ggml_tensor * a,
+            int32_t              kv_rot);
+
     GGML_API void ggml_flash_attn_ext_set_n_kv_max(
             struct ggml_tensor * a,
             int32_t              n_kv_max);

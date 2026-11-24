@@ -195,7 +195,8 @@ public:
     uint32_t get_n_kv(const slot_info & sinfo) const;
 
     // active cell count when position p lives in physical cell p; 0 for any non-contiguous layout
-    uint32_t get_n_kv_pos_contiguous(const slot_info & sinfo, const llama_ubatch & ubatch) const;
+    // with kv_rot, also a full ring of one position run: *kv_rot is then the cell of its oldest position (else 0)
+    uint32_t get_n_kv_pos_contiguous(const slot_info & sinfo, const llama_ubatch & ubatch, uint32_t * kv_rot = nullptr) const;
 
     // attention over the cells of each sequence of the ubatch instead of the whole cache (see ggml_flash_attn_ext_rows)
     // the ubatch splits into n_slices groups of tokens with one sequence each
@@ -424,7 +425,7 @@ public:
     //
 
     uint32_t get_n_kv() const;
-    uint32_t get_n_kv_pos_contiguous() const;
+    uint32_t get_n_kv_pos_contiguous(uint32_t * kv_rot = nullptr) const;
     uint32_t get_n_kv_rows() const;
     uint32_t get_size() const;
 

@@ -1,0 +1,37 @@
+#version 450
+
+// Fused loop control mix (Inkling 2's cross-pass controllers), element-wise over [ne0, ne1]:
+//
+//   dst = (cur - tanh(f)*cur) + tanh(g)*msg      TANH, MUL, SUB, TANH, MUL, ADD
+
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter
+{
+    uint ne0;
+    uint ne1;
+    uint nbf1; uint nbg1; uint nbc1; uint nbm1; uint nbd1;   // row strides, in elements
+    uint f_offset; uint g_offset; uint c_offset; uint m_offset; uint d_offset;
+};
+
+layout(binding = 0, std430) readonly buffer F { float data_f[]; };
+layout(binding = 1, std430) readonly buffer G { float data_g[]; };
+layout(binding = 2, std430) readonly buffer C { float data_c[]; };
+layout(binding = 3, std430) readonly buffer M { float data_m[]; };
+layout(binding = 4, std430) writeonly buffer D { float data_d[]; };
+
+// as GGML_UNARY_OP_TANH
+float op_tanh(float x) {
+    return 1.0f - 2.0f / (exp(2.0f*x) + 1.0f);
+}
+
+void main() {
+    const uint i0 = gl_GlobalInvocationID.x;
+    const uint i1 = gl_GlobalInvocationID.y;
+    if (i0 >= ne0) {
+        return;
+    }
+    const float cur = data_c[c_offset + i1*nbc1 + i0];
+    const float kept = cur - op_tanh(data_f[f_offset + i1*nbf1 + i0])*cur;
+    data_d[d_offset + i1*nbd1 + i0] = kept + op_tanh(data_g[g_offset + i1*nbg1 + i0])*data_m[m_offset + i1*nbm1 + i0];
+}

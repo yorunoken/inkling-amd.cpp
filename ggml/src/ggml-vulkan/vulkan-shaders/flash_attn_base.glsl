@@ -19,6 +19,8 @@ layout (constant_id = 13) const uint32_t FaTypeV = 0;
 // sizeof(decode buffer): quants -> ggml block size; F32 -> 16 (decodeBufF32 vec4).
 layout (constant_id = 14) const uint32_t FaBlockBytesK = 2;
 layout (constant_id = 15) const uint32_t FaBlockBytesV = 2;
+// GGML_OP_FLASH_ATTN_EXT_BANDED: band width of the additive relative-position bias, 0 = plain FA
+layout (constant_id = 16) const uint32_t RelExtent = 0;
 
 const bool USE_MASK_OPT    = (Flags & 1) != 0;
 const bool MASK_ENABLE     = (Flags & 2) != 0;
@@ -79,6 +81,8 @@ layout (push_constant) uniform parameter {
 } p;
 
 #define SINK_ENABLE_BIT (1<<24)
+// sinks are [n_head, N]: one per head and query row (banded op only)
+#define SINK_PER_ROW_BIT (1<<25)
 #define N_LOG2_MASK 0xFFFF
 
 layout (binding = 4) readonly buffer S {float data_s[];};
@@ -89,6 +93,9 @@ layout (binding = 5) writeonly buffer OV4 {D_TYPEV4 data_ov4[];};
 layout (binding = 6) readonly buffer MO {uint32_t data_mask_opt[];};
 
 layout (binding = 7) readonly buffer SP {int32_t data_sparse[];};
+
+// banded relative-position logits, contiguous [RelExtent, n_head, N, ne3] f32
+layout (binding = 8) readonly buffer REL {float data_rel[];};
 
 // Use -FLT_MAX/2 rather than -inf to reduce the possibility of NaNs, e.g. when computing Mold-M.
 #define NEG_FLT_MAX_OVER_2 uintBitsToFloat(0xFEFFFFFF)
@@ -248,6 +255,51 @@ bool fa_kv_index(uint lin, out uint kv_col) {
     }
     kv_col = lin;
     return !KV_bounds_check || lin < KV;
+}
+
+// The sink of query row `row` (global, not tile-local) when gqa_ratio == 1.
+float fa_sink(const in uint32_t row, const in uint32_t iq2)
+{
+    if ((p.mask_n_head_log2 & SINK_PER_ROW_BIT) != 0) {
+        return data_s[iq2 + p.neq2 * min(row, N - 1)];
+    }
+    return float(perElemOpGetSink(row, 0u, ACC_TYPE(0), iq2));
+}
+
+const bool BANDED = RelExtent != 0;
+
+// Banded bias: score(row, col) += rel[dist, head, row] for 0 <= dist = row + (KV - N) - kv_idx(col) < RelExtent.
+// Requires gqa_ratio == 1, so N is the true number of query rows.
+// K/V may be a full ring buffer whose oldest row is kv_rot: kv_idx(col) = (col - kv_rot) mod KV. The banded op has
+// no ALiBi (max_bias == 0, m0/m1 unused), so p.m1 carries the kv_rot bits.
+uint32_t fa_kv_idx(const in uint32_t col)
+{
+    const uint32_t kv_rot = floatBitsToUint(p.m1);
+    return col >= kv_rot ? col - kv_rot : col + KV - kv_rot;
+}
+
+bool fa_rel_tile(const in uint32_t row0, const in uint32_t nrows, const in uint32_t col0, const in uint32_t ncols)
+{
+    const uint32_t kv_rot = floatBitsToUint(p.m1);
+    if (col0 < kv_rot && col0 + ncols > kv_rot) {
+        return true; // the tile spans the ring's wrap
+    }
+    const int off = int(KV) - int(N);
+    const int dmax = int(row0 + nrows - 1) + off - int(fa_kv_idx(col0));
+    const int dmin = int(row0) + off - int(fa_kv_idx(col0) + ncols - 1);
+    return dmax >= 0 && dmin < int(RelExtent);
+}
+
+float fa_rel(const in uint32_t row, const in uint32_t col)
+{
+    if (col >= KV) {
+        return 0.0;
+    }
+    const int dist = int(row) + int(KV) - int(N) - int(fa_kv_idx(col));
+    if (row >= N || dist < 0 || dist >= int(RelExtent)) {
+        return 0.0;
+    }
+    return data_rel[uint(dist) + RelExtent * (iq2 + p.neq2 * (row + N * iq3))];
 }
 
 // Bias applied to softmax to stay in fp16 range.

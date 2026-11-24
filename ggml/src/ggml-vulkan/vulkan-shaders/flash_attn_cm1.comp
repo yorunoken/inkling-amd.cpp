@@ -432,6 +432,21 @@ void main() {
             barrier();
         }
 
+        if (BANDED && fa_rel_tile(i * Br, Br, j * Bc, Bc)) {
+            [[unroll]] for (uint32_t idx = 0; idx < Bc * Br / 4; idx += gl_WorkGroupSize.x) {
+                uint32_t c = (idx + tid) / (Br / 4);
+                uint32_t r = (idx + tid) % (Br / 4);
+                if (idx + tid < Bc * Br / 4 || idx + gl_WorkGroupSize.x <= Bc * Br / 4) {
+                    if (!KV_bounds_check || j * Bc + c < KV) {
+                        const uint32_t col = j * Bc + c;
+                        const uint32_t row = i * Br + r * 4;
+                        sfsh[c * sfshstride + r] += ACC_TYPEV4(fa_rel(row, col), fa_rel(row + 1, col), fa_rel(row + 2, col), fa_rel(row + 3, col));
+                    }
+                }
+            }
+            barrier();
+        }
+
         float eMf[rows_per_thread];
         [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
             const uint r_vec  = tile_row(r) / 4;
@@ -685,7 +700,7 @@ void main() {
 
     if ((p.mask_n_head_log2 & SINK_ENABLE_BIT) != 0) {
         [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
-            float sink = perElemOpGetSink(tile_row(r), 0u, ACC_TYPE(0), iq2);
+            float sink = fa_sink(i * Br + tile_row(r), iq2);
 
             float ms = 1.0f;
             float vs = 1.0f;
