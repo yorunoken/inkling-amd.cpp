@@ -2572,6 +2572,11 @@ struct llama_model_inkling2 : public llama_model_base {
     llama_model_inkling2(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
+    void post_load_data() override;
+
+    // static short-conv weights with the residual and the output scale folded in: (x + conv(x, w))*s = conv(x, w')
+    std::map<const ggml_tensor *, ggml_tensor *> conv_folded;
+    std::map<const ggml_tensor *, ggml_tensor *> rel_bias_padded;
     uint32_t graph_nodes_per_tensor() const override { return 32; }
 
     // the layers stored in the file

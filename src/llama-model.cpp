@@ -2356,6 +2356,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
     }
 
+    post_load_data();
+
     load_tensors_hadamard();
 
     llama_model_shared_host_views(layers, pimpl->ctx_shared_views, hdmd.rot, prec_policy, w_scales);
@@ -2525,6 +2527,57 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
     } else if (hdmd.inverse_blocks.count("token_embd.weight") && !ml.get_weight("output.weight")) {
         throw std::runtime_error("a tied Hadamard output requires version 2 and tied_output=true");
     }
+}
+
+std::vector<ggml_tensor *> llama_model::make_derived_f32(const std::vector<const ggml_tensor *> & like,
+        const std::vector<std::vector<float>> & data, const char * suffix) {
+    GGML_ASSERT(like.size() == data.size());
+    std::vector<ggml_tensor *> out(like.size(), nullptr);
+
+    // one context and buffer per buffer type
+    std::map<ggml_backend_buffer_type_t, std::vector<size_t>> by_buft;
+    for (size_t i = 0; i < like.size(); ++i) {
+        GGML_ASSERT(like[i]->buffer != nullptr && ggml_is_matrix(like[i]) && like[i]->ne[0] > 0);
+        GGML_ASSERT(data[i].size() % like[i]->ne[0] == 0);
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(like[i]->buffer);
+        // CPU extra buffer types (e.g. CPU_REPACK) only accept tensors they can repack
+        if (ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft)) {
+            if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                buft = ggml_backend_dev_buffer_type(dev);
+            }
+        }
+        by_buft[buft].push_back(i);
+    }
+
+    for (const auto & [buft, idxs] : by_buft) {
+        ggml_init_params params = {
+            /*.mem_size   =*/ idxs.size()*ggml_tensor_overhead(),
+            /*.mem_buffer =*/ NULL,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr ctx { ggml_init(params) };
+        if (!ctx) {
+            throw std::runtime_error("failed to create the derived weight context");
+        }
+        for (size_t i : idxs) {
+            const int64_t columns = like[i]->ne[0];
+            out[i] = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, columns, data[i].size()/columns);
+            ggml_format_name(out[i], "%s%s", like[i]->name, suffix);
+        }
+        ggml_backend_buffer_ptr buffer { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft) };
+        if (!buffer) {
+            throw std::runtime_error(format("unable to allocate the %s derived weight buffer", ggml_backend_buft_name(buft)));
+        }
+        ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        for (size_t i : idxs) {
+            ggml_backend_tensor_set(out[i], data[i].data(), 0, data[i].size()*sizeof(float));
+        }
+        std::vector<ggml_backend_buffer_ptr> buffers;
+        buffers.emplace_back(std::move(buffer));
+        pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(buffers));
+    }
+
+    return out;
 }
 
 // make one Hadamard matrix per block size and one sign vector per width (the GGUF does not contain them)

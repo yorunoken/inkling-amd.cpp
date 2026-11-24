@@ -1122,8 +1122,15 @@ struct llama_model {
     // optional, runs after the scale pass
     virtual void post_arch_tensors(llama_model_loader &) {}
 
+    // optional, runs after the tensor data is loaded
+    virtual void post_load_data() {}
+
 protected:
     llama_model_params params;
+
+    // Model-owned F32 matrices with the column count and buffer type of like[i].
+    std::vector<ggml_tensor *> make_derived_f32(const std::vector<const ggml_tensor *> & like,
+            const std::vector<std::vector<float>> & data, const char * suffix);
 
     struct impl;
     std::unique_ptr<impl> pimpl;

@@ -166,6 +166,64 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
     }
 }
 
+// fold the residual and the output scale of the static short convs into their weights: the input is the window's
+// last column, so (x_t + sum_l w_l x_{t-l})*s = sum_l w'_l x_{t-l} with w' = (w + e_last)*s (one op instead of three)
+void llama_model_inkling2::post_load_data() {
+    const int64_t n_conv = hparams.n_shortconv_l_cache;
+    const float   s      = 1.0f/sqrtf(n_conv + 1);
+
+    std::vector<const ggml_tensor *> like;
+    std::vector<std::vector<float>> data;
+    auto add = [&](const ggml_tensor * w) {
+        if (!w || w->type != GGML_TYPE_F32 || w->ne[0] != n_conv || !ggml_is_contiguous(w) || conv_folded.count(w) ||
+            std::find(like.begin(), like.end(), w) != like.end()) {
+            return;
+        }
+        std::vector<float> v(ggml_nelements(w));
+        ggml_backend_tensor_get(w, v.data(), 0, ggml_nbytes(w));
+        for (size_t i = 0; i < v.size(); i += n_conv) {
+            v[i + n_conv - 1] += 1.0f;
+            for (int64_t l = 0; l < n_conv; ++l) {
+                v[i + l] *= s;
+            }
+        }
+        like.push_back(w);
+        data.push_back(std::move(v));
+    };
+    for (int il = 0; il < n_layer_phys(); ++il) {
+        const auto & layer = layers[il];
+        add(layer.attn_post_conv);
+        add(layer.ffn_post_conv);
+        // the full-attention K and V convs add input-dependent taps before the residual
+        if (hparams.is_swa(il)) {
+            add(layer.attn_k_conv);
+            add(layer.attn_v_conv);
+        }
+    }
+    const auto folded = make_derived_f32(like, data, ".folded");
+    for (size_t i = 0; i < like.size(); ++i) {
+        conv_folded[like[i]] = folded[i];
+    }
+
+    like.clear();
+    data.clear();
+    for (int il = 0; il < n_layer_phys(); ++il) {
+        const auto * w = layers[il].attn_rel_bias;
+        if (w->type != GGML_TYPE_F32 || !ggml_is_contiguous(w)) {
+            continue;
+        }
+        // Dense attention uses a zero bias row for positions beyond the table.
+        std::vector<float> v(ggml_nelements(w) + w->ne[0], 0.0f);
+        ggml_backend_tensor_get(w, v.data(), 0, ggml_nbytes(w));
+        like.push_back(w);
+        data.push_back(std::move(v));
+    }
+    const auto padded = make_derived_f32(like, data, ".padded");
+    for (size_t i = 0; i < like.size(); ++i) {
+        rel_bias_padded[like[i]] = padded[i];
+    }
+}
+
 std::unique_ptr<llm_graph_context> llama_model_inkling2::build_arch_graph(const llm_graph_params & params) const {
     return std::make_unique<graph>(params);
 }
@@ -270,6 +328,13 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
     x = ggml_concat(ctx0, past, x, 0);
 
     build_conv_state_store(inp, state, x, n_conv - 1, offset*(n_conv - 1)*ggml_element_size(state));
+
+    if (!dynamic) {
+        const auto & folded = static_cast<const llama_model_inkling2 &>(model).conv_folded;
+        if (auto it = folded.find(weight); it != folded.end()) {
+            return ggml_reshape_2d(ctx0, ggml_ssm_conv(ctx0, x, it->second), n_channels, n_tokens);
+        }
+    }
 
     ggml_tensor * out = ggml_ssm_conv(ctx0, x, weight);
     out = ggml_reshape_2d(ctx0, out, n_channels, n_tokens);
@@ -496,13 +561,19 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
         ggml_tensor * sinks = build_lora_mm(layer.attn_sink_proj, inputs[0]);
 
+        auto padded_bias = [&] {
+            const auto & padded = static_cast<const llama_model_inkling2 &>(model).rel_bias_padded;
+            auto it = padded.find(layer.attn_rel_bias);
+            return it != padded.end() ? it->second : ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0);
+        };
+
         if (use_banded(il, is_swa) && !is_swa && n_rows_dense_reserve > 0) {
             // reserve only, output unused: the dense bias of the first rows over the full cache, as a small ubatch
             // builds it. Once, before the first banded layer: the banded mask it allocates is not in that ubatch
             const int64_t nr = n_rows_dense_reserve;
             n_rows_dense_reserve = 0;
             ggml_tensor * r_s = ggml_view_3d(ctx0, Rcur, Rcur->ne[0], n_head, nr, Rcur->nb[1], Rcur->nb[2], 0);
-            ggml_tensor * t_s = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), r_s);
+            ggml_tensor * t_s = ggml_mul_mat(ctx0, padded_bias(), r_s);
             t_s = ggml_cont(ctx0, ggml_permute(ctx0, t_s, 1, 0, 2, 3));
             ggml_tensor * p_s = ggml_view_2d(ctx0, rel_pos, n_kv, nr, rel_pos->nb[1], 0);
             ggml_tensor * b_s = ggml_get_rows(ctx0, t_s, p_s);
@@ -568,7 +639,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             }
         } else {
             // project before gathering: only the gathered bias is n_kv x n_tokens x n_head
-            ggml_tensor * table = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
+            ggml_tensor * table = ggml_mul_mat(ctx0, padded_bias(), Rcur);
 
             // per-query sink t: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s)))
             table = ggml_sub(ctx0, table, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
