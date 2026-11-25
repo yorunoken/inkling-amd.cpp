@@ -1420,6 +1420,8 @@ struct ggml_backend_vk_context {
         // and compute buffers (kind 2). A graph's own range of kinds 1 and 2 (block) is evicted before it runs.
         std::vector<vk_buffer> bufs;
         std::vector<int> buf_kind;
+        uint64_t bounds_uid = 0;
+        std::map<const vk_buffer_struct *, size_t> graph_end;
         std::vector<size_t> buf_block;
         std::vector<size_t> buf_seen;                                                        // decode graphs' end
         std::vector<std::pair<uint32_t, size_t>> pages;                                      // (buf, offset)

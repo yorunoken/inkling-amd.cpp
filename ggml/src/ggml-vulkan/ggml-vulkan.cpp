@@ -16185,29 +16185,38 @@ static void ggml_vk_ec_prepare(ggml_backend_vk_context * ctx, const ggml_cgraph 
     if (!ec.initialized) {
         return;
     }
-    std::map<const vk_buffer_struct *, size_t> end;
-    for (int i = 0; i < cgraph->n_nodes; i++) {
-        const ggml_tensor * node = cgraph->nodes[i];
-        for (int s = -1; s < GGML_MAX_SRC; s++) {
-            const ggml_tensor * t = s < 0 ? node : node->src[s];
-            if (!t || !t->buffer || t->buffer->buft != &ctx->device->buffer_type ||
-                ggml_backend_buffer_get_usage(t->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
-                continue;
-            }
-            const vk_buffer & b = ((ggml_backend_vk_buffer_context *) t->buffer->context)->dev_buffer;
-            const ggml_tensor * base = t->view_src ? t->view_src : t;
-            size_t & e = end[b.get()];
-            e = std::max(e, vk_tensor_offset(base) + ggml_nbytes(base));
-            if (getenv("GGML_VK_EXPERT_CACHE_BORROW") == nullptr || atoi(getenv("GGML_VK_EXPERT_CACHE_BORROW")) != 0) {
-                ggml_vk_ec_add_buf(ctx, b, 2);
+    auto & end = ec.graph_end;
+    // A scheduler split gets a new UID whenever its storage is assigned again.
+    if (cgraph->uid == 0 || ec.bounds_uid != cgraph->uid) {
+        ec.bounds_uid = cgraph->uid;
+        end.clear();
+        const char * setting = getenv("GGML_VK_EXPERT_CACHE_BORROW");
+        const bool borrow = !setting || atoi(setting) != 0;
+        for (int i = 0; i < cgraph->n_nodes; i++) {
+            const ggml_tensor * node = cgraph->nodes[i];
+            for (int s = -1; s < GGML_MAX_SRC; s++) {
+                const ggml_tensor * t = s < 0 ? node : node->src[s];
+                if (!t || !t->buffer || t->buffer->buft != &ctx->device->buffer_type ||
+                    ggml_backend_buffer_get_usage(t->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+                    continue;
+                }
+                const vk_buffer & b = ((ggml_backend_vk_buffer_context *) t->buffer->context)->dev_buffer;
+                const ggml_tensor * base = t->view_src ? t->view_src : t;
+                auto [it, is_new] = end.try_emplace(b.get(), 0);
+                it->second = std::max(it->second, vk_tensor_offset(base) + ggml_nbytes(base));
+                if (borrow && is_new) {
+                    ggml_vk_ec_add_buf(ctx, b, 2);
+                }
             }
         }
     }
     std::vector<bool> dead(ec.bufs.size(), false);
+    bool needs_eviction = false;
     for (size_t bi = 0; bi < ec.bufs.size(); bi++) {
         if (!ec.bufs[bi]) {
             continue;
         }
+        const size_t old_block = ec.buf_block[bi];
         if (ec.buf_kind[bi] == 1) {
             ec.buf_block[bi] = staging ? ec.bufs[bi]->size : 0;
         } else if (ec.buf_kind[bi] == 2) {
@@ -16220,6 +16229,11 @@ static void ggml_vk_ec_prepare(ggml_backend_vk_context * ctx, const ggml_cgraph 
             }
             ec.buf_block[bi] = dead[bi] ? ec.bufs[bi]->size : std::max(e, staging ? 0 : ec.buf_seen[bi]);
         }
+        needs_eviction |= dead[bi] || ec.buf_block[bi] > old_block;
+    }
+    // Resident pages already lie outside the previous blocked ranges.
+    if (!needs_eviction) {
+        return;
     }
 
     const size_t P = ec.page_size;
@@ -16310,28 +16324,36 @@ static void ggml_vk_ec_update(ggml_backend_vk_context * ctx) {
     }
     std::sort(units.begin(), units.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
 
-    std::set<std::pair<ggml_backend_vk_buffer_context *, uint64_t>> want;
+    std::map<ggml_backend_vk_buffer_context *, std::vector<uint8_t>> want;
+    size_t n_wanted = 0;
     for (const auto & [score, unit] : units) {
         const ggml_tensor * w = unit.first;
         auto * bc = (ggml_backend_vk_buffer_context *) w->buffer->context;
         const size_t off = vk_tensor_offset(w) + w->view_offs + (size_t) unit.second * w->nb[2];
         const uint64_t p0 = off / P, p1 = (off + w->nb[2] - 1) / P;
-        size_t extra = 0;
-        for (uint64_t p = p0; p <= p1; p++) {
-            extra += !want.count({ bc, p });
+        auto & mask = want[bc];
+        if (mask.empty()) {
+            mask.resize(bc->dev_buffer->size / P);
         }
-        if (want.size() + extra > n_pages) {
+        const auto first = mask.begin() + p0;
+        const auto last = mask.begin() + p1 + 1;
+        const size_t extra = std::count(first, last, uint8_t(0));
+        if (n_wanted + extra > n_pages) {
             continue;
         }
-        for (uint64_t p = p0; p <= p1; p++) {
-            want.insert({ bc, p });
+        std::fill(first, last, 1);
+        n_wanted += extra;
+        if (n_wanted == n_pages) {
+            break;
         }
     }
 
     // evict: back to host pages first, then reuse the VRAM pages
     std::map<ggml_backend_vk_buffer_context *, std::vector<vk::SparseMemoryBind>> binds;
     for (auto it = ec.resident.begin(); it != ec.resident.end();) {
-        if (want.count(it->first)) {
+        auto mask = want.find(it->first.first);
+        if (mask != want.end() && mask->second[it->first.second]) {
+            mask->second[it->first.second] = 0; // already resident
             ++it;
             continue;
         }
@@ -16350,20 +16372,22 @@ static void ggml_vk_ec_update(ggml_backend_vk_context * ctx) {
     // hand out pages in (buffer, offset) order, so runs stay contiguous in both buffer and memory
     std::sort(usable.begin(), usable.end(), [&](uint32_t a, uint32_t b) { return ec.pages[a] > ec.pages[b]; });
     std::map<std::pair<ggml_backend_vk_buffer_context *, uint32_t>, std::vector<vk::BufferCopy>> copies;
-    std::set<uint32_t> taken;
-    for (const auto & key : want) {
-        if (ec.resident.count(key) || usable.empty()) {
-            continue;
+    std::vector<uint8_t> taken(ec.pages.size());
+    for (const auto & [bc, mask] : want) {
+        for (size_t p = 0; p < mask.size(); p++) {
+            if (!mask[p]) {
+                continue;
+            }
+            const uint32_t pg = usable.back();
+            usable.pop_back();
+            taken[pg] = 1;
+            ec.resident[{ bc, p }] = pg;
+            const auto [bi, off] = ec.pages[pg];
+            copies[{ bc, bi }].push_back({ p * P, off, P });
+            binds[bc].push_back({ p * P, P, ec.bufs[bi]->device_memory, off });
         }
-        const uint32_t pg = usable.back();
-        usable.pop_back();
-        taken.insert(pg);
-        ec.resident[key] = pg;
-        const auto [bi, off] = ec.pages[pg];
-        copies[{ key.first, bi }].push_back({ key.second * P, off, P });
-        binds[key.first].push_back({ key.second * P, P, ec.bufs[bi]->device_memory, off });
     }
-    ec.free_pages.erase(std::remove_if(ec.free_pages.begin(), ec.free_pages.end(), [&](uint32_t pg) { return taken.count(pg) > 0; }),
+    ec.free_pages.erase(std::remove_if(ec.free_pages.begin(), ec.free_pages.end(), [&](uint32_t pg) { return taken[pg]; }),
                         ec.free_pages.end());
     if (!copies.empty()) {
         vk_context subctx = ggml_vk_create_temporary_context(ctx->compute_cmd_pool);
