@@ -9174,6 +9174,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const uint32_t rel_extent = rel ? (uint32_t) rel->ne[0] : 0;
     // ring buffer K/V: row kv_rot holds the oldest position
     const uint32_t kv_rot = rel ? (uint32_t) ggml_get_op_params_i32(dst, 5) : 0;
+    // no mask: causal from positions
+    const bool rel_causal = rel && ggml_get_op_params_i32(dst, 6) != 0;
     // [n_head, N] sinks, one per head and query row (banded only)
     const bool sink_per_row = sinks && ggml_nelements(sinks) != sinks->ne[0];
 
@@ -9670,7 +9672,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         v_buf = v_dst;
     }
 
-    uint32_t mask_n_head_log2 = ((sinks != nullptr) << 24) | (sink_per_row << 25) | n_head_log2;
+    uint32_t mask_n_head_log2 = ((sinks != nullptr) << 24) | (sink_per_row << 25) | (rel_causal << 26) | n_head_log2;
 
     if (use_mask_opt)
     {

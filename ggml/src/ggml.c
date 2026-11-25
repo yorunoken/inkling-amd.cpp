@@ -5648,6 +5648,13 @@ void ggml_flash_attn_ext_banded_set_kv_rot(
     ggml_set_op_params_i32(a, 5, kv_rot);
 }
 
+void ggml_flash_attn_ext_banded_set_causal(
+        struct ggml_tensor * a) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT_BANDED && a->src[3] == NULL && a->src[7] == NULL);
+
+    ggml_set_op_params_i32(a, 6, 1);
+}
+
 void ggml_flash_attn_ext_banded_set_rel_pos(
         struct ggml_tensor * a,
         struct ggml_tensor * rel_pos) {

@@ -2339,6 +2339,10 @@ extern "C" {
             struct ggml_tensor * a,
             int32_t              kv_rot);
 
+    // banded only, no mask: causal from positions, keys with rel_dist < 0 are masked
+    GGML_API void ggml_flash_attn_ext_banded_set_causal(
+            struct ggml_tensor * a);
+
     // Single query, single batch. I32 [n_kv] indexes the relative bias table by physical K/V row.
     // Indices outside the table give zero bias. This replaces the implicit distance calculation.
     GGML_API void ggml_flash_attn_ext_banded_set_rel_pos(

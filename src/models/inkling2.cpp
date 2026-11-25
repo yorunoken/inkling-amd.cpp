@@ -581,12 +581,17 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             ggml_tensor * r_s = ggml_view_3d(ctx0, Rcur, Rcur->ne[0], n_head, nr, Rcur->nb[1], Rcur->nb[2], 0);
             ggml_tensor * t_s = ggml_mul_mat(ctx0, padded_bias(), r_s);
             t_s = ggml_cont(ctx0, ggml_permute(ctx0, t_s, 1, 0, 2, 3));
-            ggml_tensor * p_s = ggml_view_2d(ctx0, rel_pos, n_kv, nr, rel_pos->nb[1], 0);
+            // the distances of nr rows: a view would keep the [n_kv, n_tokens] input in the reserve graph
+            ggml_tensor * p_s = ggml_new_tensor_2d(ctx0, rel_pos->type, n_kv, nr);
             ggml_tensor * b_s = ggml_get_rows(ctx0, t_s, p_s);
             b_s = ggml_cont(ctx0, ggml_permute(ctx0, ggml_reshape_4d(ctx0, b_s, n_head, n_kv, nr, 1), 2, 0, 1, 3));
             ggml_tensor * q_s = ggml_cont(ctx0, ggml_view_3d(ctx0, Qcur, n_embd_head, n_head, nr, Qcur->nb[1], Qcur->nb[2], 0));
+            // a mask of nr rows, as that ubatch has: the full ubatch mask is not in the banded graph either
+            ggml_tensor * full_mask = attn->self_attn_mask.raw;
+            attn->self_attn_mask.raw = ggml_new_tensor_4d(ctx0, full_mask->type, full_mask->ne[0], nr, 1, 1);
             ggml_build_forward_expand(gf, build_attn(inp, nullptr, nullptr, nullptr, q_s, nullptr, nullptr, b_s,
                     ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_head), 0.0f), 1.0f/sqrtf(n_embd_head), il));
+            attn->self_attn_mask.raw = full_mask;
         }
         if (banded || indexed) {
             const auto * cache = is_swa ? attn->mctx->get_swa() : attn->mctx->get_base();
@@ -624,8 +629,12 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             ggml_tensor * mask = is_swa ? attn->self_attn_mask_swa.raw : attn->self_attn_mask.raw;
             // one banded mask per graph and cache: each layer's own view would be a separate scheduler input copy
             ggml_tensor *& m = mask_banded[is_swa];
+            // full attention prefill: causal from positions, so the [n_kv, n_tokens] mask is never built
+            const bool causal = !indexed && !is_swa;
             if (indexed) {
                 m = mask;
+            } else if (causal) {
+                m = nullptr;
             } else if (!m) {
                 m = ggml_cont(ctx0, ggml_view_4d(ctx0, mask, n_kv_b, mask->ne[1], mask->ne[2], mask->ne[3],
                         mask->nb[1], mask->nb[2], mask->nb[3], 0));
@@ -638,6 +647,9 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
                 ggml_flash_attn_ext_banded_set_rel_pos(cur, rel_pos);
             } else if (inp->kv_rot[is_swa]) {
                 ggml_flash_attn_ext_banded_set_kv_rot(cur, inp->kv_rot[is_swa]);
+            }
+            if (causal) {
+                ggml_flash_attn_ext_banded_set_causal(cur);
             }
             ggml_flash_attn_ext_add_sinks(cur, ggml_reshape_3d(ctx0, sinks, n_head, n_tokens, 1));
             ggml_prec_set_acc(cur, GGML_PREC_F32);

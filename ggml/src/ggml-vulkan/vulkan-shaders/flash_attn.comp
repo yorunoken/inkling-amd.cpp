@@ -191,6 +191,9 @@ void main() {
 
     [[dont_unroll]]
     for (uint32_t j = start_j; j < end_j; ++j) {
+        if (fa_causal_skip_tile(i * Br, Br, j * Bc, Bc)) {
+            continue;
+        }
         if (MASK_ENABLE) {
             if (USE_MASK_OPT && mask_opt_idx != j / 16) {
                 mask_opt_idx = j / 16;
@@ -462,7 +465,7 @@ void main() {
             }
         }
 
-        if (BANDED && fa_rel_tile(i * Br, Br, j * Bc, Bc)) {
+        if (BANDED && (fa_rel_tile(i * Br, Br, j * Bc, Bc) || fa_causal_tile(i * Br, Br, j * Bc, Bc))) {
             [[unroll]] for (uint32_t c = 0; c < cols_per_thread; ++c) {
                 [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
                     Sf[r][c] += ACC_TYPE(fa_rel(i * Br + tile_row(r), j * Bc + c * cols_per_iter + col_tid));

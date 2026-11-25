@@ -10218,7 +10218,7 @@ struct test_flash_attn_ext_banded : public test_case {
     const int64_t n_q;
     const int64_t n_kv;
     const int64_t rel_extent;
-    const int mask_kind; // 0: none, 1: causal, 2: causal sliding window with dist < rel_extent
+    const int mask_kind; // 0: none, 1: causal, 2: causal sliding window with dist < rel_extent, 3: causal without a mask
     const ggml_type kv_type;
     const ggml_type rel_type;
     const bool strided;
@@ -10276,7 +10276,7 @@ struct test_flash_attn_ext_banded : public test_case {
         ggml_set_name(r, "rel_logits");
 
         ggml_tensor * m = nullptr;
-        if (mask_kind != 0) {
+        if (mask_kind == 1 || mask_kind == 2) {
             m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, n_q, 1, 1);
             ggml_set_name(m, "m");
         }
@@ -10284,6 +10284,9 @@ struct test_flash_attn_ext_banded : public test_case {
         ggml_tensor * out = ggml_flash_attn_ext_banded(ctx, q, k, v, m, r, 1.0f/float(d), rel_extent);
         if (kv_rot) {
             ggml_flash_attn_ext_banded_set_kv_rot(out, kv_rot);
+        }
+        if (mask_kind == 3) {
+            ggml_flash_attn_ext_banded_set_causal(out);
         }
         if (indexed) {
             ggml_tensor * pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_kv);
@@ -14854,7 +14857,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t rot : { 1, 7, 99 }) {
         test_cases.emplace_back(new test_flash_attn_ext_banded(64, 4, 1,  1, 100, 16, 2, GGML_TYPE_F32, GGML_TYPE_F32, false, rot));
         test_cases.emplace_back(new test_flash_attn_ext_banded(64, 4, 1, 40, 100, 16, 2, GGML_TYPE_F16, GGML_TYPE_F32, false, rot));
+        test_cases.emplace_back(new test_flash_attn_ext_banded(64, 4, 1, 40, 100, 16, 3, GGML_TYPE_F16, GGML_TYPE_F32, false, rot));
     }
+    // causal from positions, no mask: Inkling-2-Mini full attention prefill
+    for (ggml_type kv_type : { GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1 }) {
+        for (int64_t n_q : { 33, 64, 512, 2048 }) {
+            for (int64_t depth : { (int64_t) 0, (int64_t) 1024, (int64_t) 8192 }) {
+                test_cases.emplace_back(new test_flash_attn_ext_banded_sinks(128, 24, 8, n_q, depth + n_q, 1024, 3, kv_type, GGML_TYPE_F32, 2));
+            }
+        }
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_banded(64, 4, 1,  1, 100, 16, 3, GGML_TYPE_F32, GGML_TYPE_F32));
+    test_cases.emplace_back(new test_flash_attn_ext_banded(64, 4, 1, 77, 333, 16, 3, GGML_TYPE_F32, GGML_TYPE_F32));
+    test_cases.emplace_back(new test_flash_attn_ext_banded(128, 8, 2, 17, 33, 8, 3, GGML_TYPE_F16, GGML_TYPE_F16, true));
 
     // mask broadcast over Q heads and batches
     for (bool sinks : { false, true }) {

@@ -9106,6 +9106,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
     const int32_t     * rel_pos = dst->src[7] ? (const int32_t *) dst->src[7]->data : nullptr;
     const ggml_tensor * kv_rows = dst->src[5];
     const int64_t       kv_rot  = rel ? ggml_get_op_params_i32(dst, 5) : 0;
+    const bool          causal  = rel && ggml_get_op_params_i32(dst, 6) != 0;
 
     GGML_TENSOR_LOCALS(int64_t, neq, q,   ne)
     GGML_TENSOR_LOCALS(size_t,  nbq, q,   nb)
@@ -9217,6 +9218,9 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         for (int64_t ic = ic_start; ic < ic_end; ++ic) {
             const float mv = mp ? slope*GGML_CPU_FP16_TO_FP32(mp[ic]) : 0.0f;
             if (mv == -INFINITY) {
+                continue;
+            }
+            if (causal && iq1 + (nek1 - neq1) < (kv_rot ? (ic + nek1 - kv_rot) % nek1 : ic)) {
                 continue;
             }
 

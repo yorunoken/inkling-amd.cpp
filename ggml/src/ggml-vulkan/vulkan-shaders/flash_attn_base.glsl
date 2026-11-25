@@ -83,6 +83,7 @@ layout (push_constant) uniform parameter {
 #define SINK_ENABLE_BIT (1<<24)
 // sinks are [n_head, N]: one per head and query row (banded op only)
 #define SINK_PER_ROW_BIT (1<<25)
+#define REL_CAUSAL_BIT (1<<26)
 #define N_LOG2_MASK 0xFFFF
 
 layout (binding = 4) readonly buffer S {float data_s[];};
@@ -290,12 +291,46 @@ bool fa_rel_tile(const in uint32_t row0, const in uint32_t nrows, const in uint3
     return dmax >= 0 && dmin < int(RelExtent);
 }
 
+// banded without a mask: dist < 0 (a later position) is masked
+bool fa_rel_causal()
+{
+    return BANDED && (p.mask_n_head_log2 & REL_CAUSAL_BIT) != 0;
+}
+
+// every element of the tile is masked: skip it
+bool fa_causal_skip_tile(const in uint32_t row0, const in uint32_t nrows, const in uint32_t col0, const in uint32_t ncols)
+{
+    const uint32_t kv_rot = floatBitsToUint(p.m1);
+    if (!fa_rel_causal() || (col0 < kv_rot && col0 + ncols > kv_rot)) {
+        return false;
+    }
+    const int dmax = int(min(row0 + nrows, N) - 1) + int(KV) - int(N) - int(fa_kv_idx(col0));
+    return dmax < 0;
+}
+
+// some element of the tile is masked
+bool fa_causal_tile(const in uint32_t row0, const in uint32_t nrows, const in uint32_t col0, const in uint32_t ncols)
+{
+    const uint32_t kv_rot = floatBitsToUint(p.m1);
+    if (!fa_rel_causal()) {
+        return false;
+    }
+    if (col0 < kv_rot && col0 + ncols > kv_rot) {
+        return true;
+    }
+    const int dmin = int(row0) + int(KV) - int(N) - int(fa_kv_idx(col0) + ncols - 1);
+    return dmin < 0;
+}
+
 float fa_rel(const in uint32_t row, const in uint32_t col)
 {
     if (col >= KV) {
         return 0.0;
     }
     const int dist = int(row) + int(KV) - int(N) - int(fa_kv_idx(col));
+    if (dist < 0 && row < N && fa_rel_causal()) {
+        return uintBitsToFloat(0xFF800000u);
+    }
     if (row >= N || dist < 0 || dist >= int(RelExtent)) {
         return 0.0;
     }
