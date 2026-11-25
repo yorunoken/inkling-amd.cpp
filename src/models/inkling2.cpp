@@ -382,20 +382,20 @@ ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tenso
     return ggml_add(ctx0, ggml_sub(ctx0, cur, ggml_mul(ctx0, forget, cur)), ggml_mul(ctx0, gain, message));
 }
 
-bool llama_model_inkling2::graph::use_banded(int il, bool swa) {
+bool llama_model_inkling2::graph::use_banded(int il, bool swa, bool indexed) {
     const auto * cache = swa ? attn->mctx->get_swa() : attn->mctx->get_base();
     const int64_t hd = hparams.n_embd_head_k(il);
     // quantized K/V too: the dense fallback materializes an n_kv x n_tokens x n_head bias, far more than the cache saves
     const auto type_ok = [](ggml_type t) {
         return t == GGML_TYPE_F32 || t == GGML_TYPE_F16 || t == GGML_TYPE_BF16 || ggml_is_quantized(t);
     };
-    if (!(inp->n_kv_banded[swa] > 0 && (hd == 64 || hd == 128) && hparams.n_embd_head_v(il) == hd &&
+    if (!((indexed || inp->n_kv_banded[swa] > 0) && (hd == 64 || hd == 128) && hparams.n_embd_head_v(il) == hd &&
             type_ok(cache->type_k()) && type_ok(cache->type_v()) && !cache->get_k_scale(il) && !cache->get_v_scale(il) &&
             (swa ? attn->self_attn_mask_swa.raw : attn->self_attn_mask.raw)->ne[3] == 1)) {
         return false;
     }
     ggml_backend_dev_t dev = model.dev_layer(il);
-    if (!dev) {
+    if (!dev || (indexed && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU)) {
         return false;
     }
     for (const auto & [key, ok] : banded_dev_ok) {
@@ -404,17 +404,21 @@ bool llama_model_inkling2::graph::use_banded(int il, bool swa) {
         }
     }
     // a wrapped ring cache needs the K/V rotation
-    const bool rot = inp->kv_rot[swa] != 0;
+    const bool rot = !indexed && inp->kv_rot[swa] != 0;
+    const int64_t n_kv = indexed ? cache->get_n_kv() : rot ? 2 : 1;
     const int64_t nh  = hparams.n_head(il);
     const int64_t nkv = hparams.n_head_kv(il);
     ggml_tensor * pq = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, hd, 1, nh, 1);
-    ggml_tensor * pk = ggml_new_tensor_4d(ctx0, cache->type_k(), hd, rot ? 2 : 1, nkv, 1);
-    ggml_tensor * pv = ggml_new_tensor_4d(ctx0, cache->type_v(), hd, rot ? 2 : 1, nkv, 1);
-    ggml_tensor * pm = ggml_new_tensor_4d(ctx0, GGML_TYPE_F16, rot ? 2 : 1, 1, 1, 1);
+    ggml_tensor * pk = ggml_new_tensor_4d(ctx0, cache->type_k(), hd, n_kv, nkv, 1);
+    ggml_tensor * pv = ggml_new_tensor_4d(ctx0, cache->type_v(), hd, n_kv, nkv, 1);
+    ggml_tensor * pm = ggml_new_tensor_4d(ctx0, GGML_TYPE_F16, n_kv, 1, 1, 1);
     ggml_tensor * pr = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, 1, nh, 1, 1);
     ggml_tensor * op = ggml_flash_attn_ext_banded(ctx0, pq, pk, pv, pm, pr, 1.0f, 1);
     if (rot) {
         ggml_flash_attn_ext_banded_set_kv_rot(op, 1);
+    }
+    if (indexed) {
+        ggml_flash_attn_ext_banded_set_rel_pos(op, swa ? inp->self_rel_pos_swa : inp->self_rel_pos);
     }
     ggml_flash_attn_ext_add_sinks(op, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, nh, 1, 1));
     ggml_prec_set_acc(op, GGML_PREC_F32);
@@ -428,7 +432,7 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs() {
     attn = inp->get_attn();
     recr = inp->get_recr();
 
-    // banded FA needs a position-contiguous cache; small ubatches stay dense for graph reuse
+    // Prefill uses implicit distances over a position-contiguous cache. Decode uses the padded cache shape for graph reuse.
     inp->banded = cparams.flash_attn && n_tokens > n_tokens_banded_min;
     for (int i = 0; i < 2 && inp->banded; ++i) {
         // a ubatch of several sequences is dense at runtime, so the reserved worst case (a ubatch
@@ -567,7 +571,9 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             return it != padded.end() ? it->second : ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0);
         };
 
-        if (use_banded(il, is_swa) && !is_swa && n_rows_dense_reserve > 0) {
+        const bool banded = use_banded(il, is_swa);
+        const bool indexed = cparams.flash_attn && n_tokens == 1 && n_kv >= (is_swa ? 1024 : 4096) && use_banded(il, is_swa, true);
+        if (banded && !is_swa && n_rows_dense_reserve > 0) {
             // reserve only, output unused: the dense bias of the first rows over the full cache, as a small ubatch
             // builds it. Once, before the first banded layer: the banded mask it allocates is not in that ubatch
             const int64_t nr = n_rows_dense_reserve;
@@ -582,7 +588,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             ggml_build_forward_expand(gf, build_attn(inp, nullptr, nullptr, nullptr, q_s, nullptr, nullptr, b_s,
                     ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_head), 0.0f), 1.0f/sqrtf(n_embd_head), il));
         }
-        if (use_banded(il, is_swa)) {
+        if (banded || indexed) {
             const auto * cache = is_swa ? attn->mctx->get_swa() : attn->mctx->get_base();
             auto * k_rot = is_swa ? attn->self_k_rot_swa[il] : attn->self_k_rot[il];
             auto * v_rot = is_swa ? attn->self_v_rot_swa[il] : attn->self_v_rot[il];
@@ -599,7 +605,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             ggml_build_forward_expand(gf, cache->cpy_k(ctx0, Kcur, is_swa ? attn->get_k_idxs_swa() : attn->get_k_idxs(), il));
             ggml_build_forward_expand(gf, cache->cpy_v(ctx0, Vcur, is_swa ? attn->get_v_idxs_swa() : attn->get_v_idxs(), il));
 
-            const int64_t n_kv_b = inp->n_kv_banded[is_swa];
+            const int64_t n_kv_b = indexed ? n_kv : inp->n_kv_banded[is_swa];
             ggml_tensor * k_all = cache->get_k(ctx0, il);
             ggml_tensor * v_all = cache->get_v(ctx0, il);
             GGML_ASSERT(n_kv_b <= k_all->ne[2]);
@@ -618,7 +624,9 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             ggml_tensor * mask = is_swa ? attn->self_attn_mask_swa.raw : attn->self_attn_mask.raw;
             // one banded mask per graph and cache: each layer's own view would be a separate scheduler input copy
             ggml_tensor *& m = mask_banded[is_swa];
-            if (!m) {
+            if (indexed) {
+                m = mask;
+            } else if (!m) {
                 m = ggml_cont(ctx0, ggml_view_4d(ctx0, mask, n_kv_b, mask->ne[1], mask->ne[2], mask->ne[3],
                         mask->nb[1], mask->nb[2], mask->nb[3], 0));
             }
@@ -626,7 +634,9 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             ggml_tensor * rel_b = ggml_mul_mat(ctx0, layer.attn_rel_bias, Rcur);
             rel_b = ggml_reshape_4d(ctx0, rel_b, rel_b->ne[0], n_head, n_tokens, 1);
             cur = ggml_flash_attn_ext_banded(ctx0, q_fa, k_fa, v_fa, m, rel_b, 1.0f/sqrtf(n_embd_head), rel_b->ne[0]);
-            if (inp->kv_rot[is_swa]) {
+            if (indexed) {
+                ggml_flash_attn_ext_banded_set_rel_pos(cur, rel_pos);
+            } else if (inp->kv_rot[is_swa]) {
                 ggml_flash_attn_ext_banded_set_kv_rot(cur, inp->kv_rot[is_swa]);
             }
             ggml_flash_attn_ext_add_sinks(cur, ggml_reshape_3d(ctx0, sinks, n_head, n_tokens, 1));

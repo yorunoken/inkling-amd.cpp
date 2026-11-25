@@ -5628,8 +5628,20 @@ void ggml_flash_attn_ext_banded_set_kv_rot(
         int32_t              kv_rot) {
     GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT_BANDED);
     GGML_ASSERT(kv_rot >= 0 && kv_rot < a->src[1]->ne[1]);
+    GGML_ASSERT(a->src[7] == NULL);
 
     ggml_set_op_params_i32(a, 5, kv_rot);
+}
+
+void ggml_flash_attn_ext_banded_set_rel_pos(
+        struct ggml_tensor * a,
+        struct ggml_tensor * rel_pos) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT_BANDED && ggml_get_op_params_i32(a, 5) == 0);
+    GGML_ASSERT(a->src[0]->ne[1] == 1 && a->src[0]->ne[3] == 1);
+    GGML_ASSERT(rel_pos->type == GGML_TYPE_I32 && ggml_is_vector(rel_pos) && ggml_is_contiguous(rel_pos));
+    GGML_ASSERT(rel_pos->ne[0] == a->src[1]->ne[1]);
+
+    a->src[7] = rel_pos;
 }
 
 void ggml_flash_attn_ext_set_n_kv_max(

@@ -47,7 +47,7 @@ llama_memory_hybrid_iswa::llama_memory_hybrid_iswa(
         filter_attn == nullptr ?
             [&](int32_t il) { return !hparams.is_recr(il); }
             : filter_attn,
-        nullptr,
+        [&](int32_t il) -> int32_t { return hparams.has_kv(il) ? -1 : (int32_t) hparams.kv_source(il); },
         nullptr
     )),
     mem_recr(new llama_memory_recurrent(

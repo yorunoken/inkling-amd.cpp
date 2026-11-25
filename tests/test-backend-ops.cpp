@@ -10214,9 +10214,13 @@ struct test_flash_attn_ext_banded : public test_case {
     const ggml_type rel_type;
     const bool strided;
     const int64_t kv_rot; // K/V as a full ring buffer whose oldest row is kv_rot
+    const bool indexed;
 
     std::string vars() override {
         std::string s = VARS_TO_STR10(d, n_head, n_head_kv, n_q, n_kv, rel_extent, mask_kind, kv_type, rel_type, strided);
+        if (indexed) {
+            return s + ",indexed=1";
+        }
         return kv_rot ? s + ",kv_rot=" + std::to_string(kv_rot) : s;
     }
 
@@ -10236,9 +10240,9 @@ struct test_flash_attn_ext_banded : public test_case {
     test_flash_attn_ext_banded(
             int64_t d, int64_t n_head, int64_t n_head_kv,
             int64_t n_q, int64_t n_kv, int64_t rel_extent,
-            int mask_kind, ggml_type kv_type, ggml_type rel_type, bool strided = false, int64_t kv_rot = 0)
+            int mask_kind, ggml_type kv_type, ggml_type rel_type, bool strided = false, int64_t kv_rot = 0, bool indexed = false)
         : d(d), n_head(n_head), n_head_kv(n_head_kv), n_q(n_q), n_kv(n_kv),
-          rel_extent(rel_extent), mask_kind(mask_kind), kv_type(kv_type), rel_type(rel_type), strided(strided), kv_rot(kv_rot) {}
+          rel_extent(rel_extent), mask_kind(mask_kind), kv_type(kv_type), rel_type(rel_type), strided(strided), kv_rot(kv_rot), indexed(indexed) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d, n_q, n_head, 1);
@@ -10272,6 +10276,11 @@ struct test_flash_attn_ext_banded : public test_case {
         if (kv_rot) {
             ggml_flash_attn_ext_banded_set_kv_rot(out, kv_rot);
         }
+        if (indexed) {
+            ggml_tensor * pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_kv);
+            ggml_set_name(pos, "rel_pos");
+            ggml_flash_attn_ext_banded_set_rel_pos(out, pos);
+        }
         ggml_prec_set_acc(out, GGML_PREC_F32);
         ggml_set_name(out, "out");
         return out;
@@ -10291,6 +10300,13 @@ struct test_flash_attn_ext_banded : public test_case {
                 ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(data[0]));
             } else if (strcmp(t->name, "rel_logits") == 0) {
                 init_tensor_uniform(t, -1.0f, 1.0f);
+            } else if (strcmp(t->name, "rel_pos") == 0) {
+                std::vector<int32_t> data(n_kv);
+                for (int64_t i = 0; i < n_kv; ++i) {
+                    const int64_t dist = (i*101) % n_kv;
+                    data[i] = dist < rel_extent ? dist : (i % 2 == 0 ? rel_extent : -1);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(data[0]));
             } else {
                 init_tensor_uniform(t, -0.25f, 0.25f);
             }
@@ -10306,8 +10322,8 @@ struct test_flash_attn_ext_banded_sinks : public test_flash_attn_ext_banded {
     }
 
     test_flash_attn_ext_banded_sinks(int64_t d, int64_t n_head, int64_t n_head_kv, int64_t n_q, int64_t n_kv, int64_t rel_extent,
-            int mask_kind, ggml_type kv_type, ggml_type rel_type, int sinks, bool strided = false, int64_t kv_rot = 0)
-        : test_flash_attn_ext_banded(d, n_head, n_head_kv, n_q, n_kv, rel_extent, mask_kind, kv_type, rel_type, strided, kv_rot), sinks(sinks) {}
+            int mask_kind, ggml_type kv_type, ggml_type rel_type, int sinks, bool strided = false, int64_t kv_rot = 0, bool indexed = false)
+        : test_flash_attn_ext_banded(d, n_head, n_head_kv, n_q, n_kv, rel_extent, mask_kind, kv_type, rel_type, strided, kv_rot, indexed), sinks(sinks) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * out = test_flash_attn_ext_banded::build_graph(ctx);
@@ -14801,6 +14817,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext_banded_sinks(128, 48, 8, 2048, 4096, 1024, 1, GGML_TYPE_F16,  GGML_TYPE_F32, 2));
     test_cases.emplace_back(new test_flash_attn_ext_banded_sinks(128, 48, 8,  512, 3000, 1024, 2, GGML_TYPE_BF16, GGML_TYPE_F32, 2));
     test_cases.emplace_back(new test_flash_attn_ext_banded(128, 8, 1, 1, 4096, 1024, 1, GGML_TYPE_F16, GGML_TYPE_F32));
+    for (ggml_type kv_type : {GGML_TYPE_Q5_1, GGML_TYPE_Q8_0}) {
+        test_cases.emplace_back(new test_flash_attn_ext_banded_sinks(128, 24, 8, 1, 28672, 1024, 1, kv_type, GGML_TYPE_F32, 1, false, 0, true));
+    }
     test_cases.emplace_back(new test_flash_attn_ext_banded(128, 8, 1, 512,  8192, 1024, 1, GGML_TYPE_F16, GGML_TYPE_F32));
     test_cases.emplace_back(new test_flash_attn_ext_banded(128, 8, 1, 512, 16384, 1024, 1, GGML_TYPE_F16, GGML_TYPE_F32));
     test_cases.emplace_back(new test_flash_attn_ext_banded(128, 8, 1, 512, 16403, 1024, 1, GGML_TYPE_F16, GGML_TYPE_F32));
@@ -14882,6 +14901,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 0, 4));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, {4, 1}, 512, 3, true, true, 8, 10, GGML_PREC_F32,
         GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 0, 4));
+    // Inkling decode uses three query heads per K/V head, each with its own bias mask.
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, 28672, 1, true, true, 0, 0, GGML_PREC_F32,
+        GGML_TYPE_Q5_1, GGML_TYPE_Q5_1, {0, 2, 1, 3}, true, false, 0, 0, 24));
 
     // FLASH_ATTN_EXT: large logits
     test_cases.emplace_back(new test_flash_attn_ext_large_logits( 64,  64, 16, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));

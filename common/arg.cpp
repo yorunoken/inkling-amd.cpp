@@ -2944,6 +2944,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ));
     add_opt(common_arg(
+        {"--inkling2-loop-share-cache"},
+        "share attention KV across Inkling 2 loop passes (experimental, default: per-pass KV)",
+        [](common_params & params) {
+            // Older looped GGUFs use the inkling2 architecture name.
+            string_parse_kv_override("inkling2.loop.kv_cache_mode=str:last_loop", params.kv_overrides);
+            string_parse_kv_override("inkling2_loop.loop.kv_cache_mode=str:last_loop", params.kv_overrides);
+        }
+    ));
+    add_opt(common_arg(
         {"--override-kv"}, "KEY=TYPE:VALUE,...",
         "advanced option to override model metadata by key. to specify multiple overrides, either use comma-separated values.\n"
         "types: int, float, bool, str. example: --override-kv tokenizer.ggml.add_bos_token=bool:false,tokenizer.ggml.add_eos_token=bool:false",

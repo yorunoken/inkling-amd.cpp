@@ -1002,6 +1002,9 @@ class GGUFWriter:
     def add_loop_gate_rank(self, value: int) -> None:
         self.add_uint32(Keys.Loop.GATE_RANK.format(arch=self.arch), value)
 
+    def add_loop_kv_cache_mode(self, value: str) -> None:
+        self.add_string(Keys.Loop.KV_CACHE_MODE.format(arch=self.arch), value)
+
     def add_loop_varying(self, value: bool) -> None:
         self.add_bool(Keys.Loop.VARYING.format(arch=self.arch), value)
 

@@ -70,10 +70,20 @@ void llama_model_inkling2_loop::load_arch_hparams(llama_model_loader & ml) {
         throw std::runtime_error(format("inkling2_loop: %zu cache slots exceed the maximum of %d", n_slot, LLAMA_MAX_LAYERS));
     }
 
+    std::string cache_mode = "per_loop";
+    ml.get_key(LLM_KV_LOOP_KV_CACHE_MODE, cache_mode, false);
+    if (cache_mode != "per_loop" && cache_mode != "last_loop") {
+        throw std::runtime_error(format("inkling2_loop: unknown KV cache mode '%s'", cache_mode.c_str()));
+    }
+
     // expand to the cache slots before load_tensors() allocates the layers and the memory
     hparams.n_layer_all = n_slot;
     for (int il = n_phys; il < (int) n_slot; ++il) {
         const int p = layer_phys(il);
+        // Each pass updates only the current ubatch rows. The final pass leaves its KV for the next ubatch.
+        if (cache_mode == "last_loop") {
+            hparams.kv_source_impl[il] = p;
+        }
         hparams.n_head_arr[il]        = hparams.n_head_arr[p];
         hparams.n_head_kv_arr[il]     = hparams.n_head_kv_arr[p];
         hparams.n_ff_arr[il]          = hparams.n_ff_arr[p];
@@ -120,7 +130,7 @@ void llama_model_inkling2_loop::load_arch_tensors(llama_model_loader & ml) {
 }
 
 void llama_model_inkling2_loop::post_arch_tensors(llama_model_loader &) {
-    // share the physical weights, each cache slot keeps its own KV and conv state
+    // Share physical weights. Each visit keeps its own convolution state.
     for (int il = n_phys; il < (int) hparams.n_layer(); ++il) {
         layers[il] = layers[layer_phys(il)];
     }

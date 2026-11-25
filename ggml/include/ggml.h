@@ -2330,6 +2330,12 @@ extern "C" {
             struct ggml_tensor * a,
             int32_t              kv_rot);
 
+    // Single query, single batch. I32 [n_kv] indexes the relative bias table by physical K/V row.
+    // Indices outside the table give zero bias. This replaces the implicit distance calculation.
+    GGML_API void ggml_flash_attn_ext_banded_set_rel_pos(
+            struct ggml_tensor * a,
+            struct ggml_tensor * rel_pos);
+
     GGML_API void ggml_flash_attn_ext_set_n_kv_max(
             struct ggml_tensor * a,
             int32_t              n_kv_max);

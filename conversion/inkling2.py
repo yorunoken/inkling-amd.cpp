@@ -305,6 +305,10 @@ class Inkling2LoopModel(Inkling2Model):
         self.gguf_writer.add_loop_count(self.loop["num_passes"])
         self.gguf_writer.add_loop_gate_rank(self.loop["gate_rank"])
         self.gguf_writer.add_loop_varying(self.loop["is_varloop"])
+        if (mode := self.hparams.get("recurrent_kv_cache_mode")) is not None:
+            if mode not in ("per_loop", "last_loop"):
+                raise ValueError(f"Inkling2Loop: unknown recurrent_kv_cache_mode {mode!r}")
+            self.gguf_writer.add_loop_kv_cache_mode(mode)
 
     def tensor_force_quant(self, name: str, new_name: str, bid: int | None, n_dims: int) -> gguf.GGMLQuantizationType | bool:
         # the reference does not quantize the loop tensors

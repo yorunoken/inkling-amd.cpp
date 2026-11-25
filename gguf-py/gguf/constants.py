@@ -333,6 +333,7 @@ class Keys:
         COUNT     = "{arch}.loop.count"
         GATE_RANK = "{arch}.loop.gate_rank"
         VARYING   = "{arch}.loop.varying"
+        KV_CACHE_MODE = "{arch}.loop.kv_cache_mode"
 
     class Metis:
         PASS_COUNT               = "{arch}.metis.pass_count"

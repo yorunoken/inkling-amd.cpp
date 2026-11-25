@@ -243,7 +243,17 @@ void main() {
                         bool kv_active = fa_kv_index(j * Bc + c, kcol);
                         if (kv_active) {
                             f16vec4 m;
-                            if (USE_SPARSE) {
+                            if ((Flags & 256u) != 0) {
+                                // Each packed row is a different head for the same query.
+                                m = f16vec4(0.0);
+                                [[unroll]] for (uint32_t h = 0; h < 4; ++h) {
+                                    const uint32_t row = r * 4 + h;
+                                    if (row < N) {
+                                        m[h] = data_m[m_offset + row * p.nem1 * KV + kcol];
+                                        max_mask = max(max_mask, float(m[h]));
+                                    }
+                                }
+                            } else if (USE_SPARSE) {
                                 // sparse is gqa-gated (m_stride == 0): all four rows share the value
                                 FLOAT_TYPE mv = FLOAT_TYPE(data_m[m_offset + kcol]);
                                 m = f16vec4(mv);
@@ -432,7 +442,8 @@ void main() {
             barrier();
         }
 
-        if (BANDED && fa_rel_tile(i * Br, Br, j * Bc, Bc)) {
+        const bool indexed_rel = (Flags & 512u) != 0;
+        if (indexed_rel || (BANDED && fa_rel_tile(i * Br, Br, j * Bc, Bc))) {
             [[unroll]] for (uint32_t idx = 0; idx < Bc * Br / 4; idx += gl_WorkGroupSize.x) {
                 uint32_t c = (idx + tid) / (Br / 4);
                 uint32_t r = (idx + tid) % (Br / 4);
@@ -440,7 +451,23 @@ void main() {
                     if (!KV_bounds_check || j * Bc + c < KV) {
                         const uint32_t col = j * Bc + c;
                         const uint32_t row = i * Br + r * 4;
-                        sfsh[c * sfshstride + r] += ACC_TYPEV4(fa_rel(row, col), fa_rel(row + 1, col), fa_rel(row + 2, col), fa_rel(row + 3, col));
+                        if (indexed_rel) {
+                            // Binding 7 supplies the per-column relative index instead of a sparse K/V list.
+                            if (row < N) {
+                                const uint32_t dist = uint32_t(data_sparse[col]);
+                                if (dist < RelExtent) {
+                                    ACC_TYPEV4 bias = ACC_TYPEV4(0.0);
+                                    [[unroll]] for (uint32_t h = 0; h < 4; ++h) {
+                                        if (row + h < N) {
+                                            bias[h] = ACC_TYPE(data_rel[dist + RelExtent * (iq2 + row + h)]);
+                                        }
+                                    }
+                                    sfsh[c * sfshstride + r] += bias;
+                                }
+                            }
+                        } else {
+                            sfsh[c * sfshstride + r] += ACC_TYPEV4(fa_rel(row, col), fa_rel(row + 1, col), fa_rel(row + 2, col), fa_rel(row + 3, col));
+                        }
                     }
                 }
             }

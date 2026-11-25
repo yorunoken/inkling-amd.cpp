@@ -1441,7 +1441,8 @@ vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk, 
 }
 
 vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool aligned, bool f32acc,
-                                                  bool use_mask, bool use_mask_opt, bool use_logit_softcap, bool use_sparse, ggml_type k_type, ggml_type v_type, uint32_t rel_extent) {
+                                                  bool use_mask, bool use_mask_opt, bool use_logit_softcap, bool use_sparse, bool gqa_head_mask,
+                                                  ggml_type k_type, ggml_type v_type, uint32_t rel_extent, bool indexed_rel) {
     const bool old_amd_windows = device->vendor_id == VK_VENDOR_ID_AMD && device->driver_id == vk::DriverId::eAmdProprietary &&
                                  (device->architecture == AMD_GCN || device->architecture == AMD_RDNA1 || device->architecture == AMD_RDNA2);
 
@@ -1452,7 +1453,9 @@ vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_
                      (use_sparse        ? 16 : 0) |
                      (params.q_in_regs  ? 32 : 0) |
                      (params.flip       ? 64 : 0) |
-                     (params.flip_direct ? 128 : 0);
+                     (params.flip_direct ? 128 : 0) |
+                     (gqa_head_mask     ? 256 : 0) |
+                     (indexed_rel       ? 512 : 0);
 
     const uint32_t subgroup_size = params.disable_subgroups ? 0 : params.subgroup_size;
 
@@ -3475,6 +3478,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_IQ4_NL],  "mul_mat_vec_id_iq4_nl_f32",  arr_dmmv_id_iq4_nl_f32_f32_len[reduc16],  arr_dmmv_id_iq4_nl_f32_f32_data[reduc16],  "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq}, 1, true, use_subgroups16, force_subgroup_size16);
         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_MXFP4],   "mul_mat_vec_id_mxfp4_f32",   OCP_DMMV_LEN(arr_dmmv_id_mxfp4_f32_f32, reduc16), OCP_DMMV_DATA(arr_dmmv_id_mxfp4_f32_f32, reduc16), "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq}, 1, true, use_subgroups16, force_subgroup_size16);
         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_NVFP4],   "mul_mat_vec_id_nvfp4_f32",   OCP_DMMV_LEN(arr_dmmv_id_nvfp4_f32_f32, reduc16), OCP_DMMV_DATA(arr_dmmv_id_nvfp4_f32_f32, reduc16), "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq}, 1, true, use_subgroups16, force_subgroup_size16);
+        if (w == DMMV_WG_SIZE_SUBGROUP && device->architecture == AMD_RDNA4 &&
+                device->driver_id == vk::DriverId::eMesaRadv && subgroup_size16 == 64 && use_subgroups16) {
+            ggml_vk_create_pipeline(device, device->pipeline_mul_mat_vec_id_nvfp4_2rows, "mul_mat_vec_id_nvfp4_f32_2rows",
+                    OCP_DMMV_LEN(arr_dmmv_id_nvfp4_f32_f32, reduc16), OCP_DMMV_DATA(arr_dmmv_id_nvfp4_f32_f32, reduc16),
+                    "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {2, 1, 1},
+                    {wg_size_subgroup16, 2}, 1, true, use_subgroups16, force_subgroup_size16);
+        }
 
 #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
         if (device->integer_dot_product) {
@@ -8752,7 +8762,13 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
 
     if (dmmv == nullptr) {
         // Fall back to f16 dequant mul mat
-        dmmv = ggml_vk_get_dequantize_mul_mat_vec_id(ctx, src0->type, src1->type, ne20, ne00);
+        // Two rows per wave improve the streaming Inkling down projection on RADV.
+        if (ctx->device->pipeline_mul_mat_vec_id_nvfp4_2rows && src0->type == GGML_TYPE_NVFP4 && src1->type == GGML_TYPE_F32 &&
+                ne00 == 1152 && ne01 == 2304 && src0->ne[2] == 128 && nei0 == 8 && nei1 == 1) {
+            dmmv = ctx->device->pipeline_mul_mat_vec_id_nvfp4_2rows;
+        } else {
+            dmmv = ggml_vk_get_dequantize_mul_mat_vec_id(ctx, src0->type, src1->type, ne20, ne00);
+        }
         quantize_y = false;
     }
 
@@ -9098,9 +9114,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const uint32_t nem2 = mask ? mask->ne[2] : 0;
     const uint32_t nem3 = mask ? mask->ne[3] : 0;
 
-    // banded relative-position bias: contiguous f32 [rel_extent, n_head, N, ne3], indexed by the true query row,
-    // so the shaders run it without gqa packing or sparse gathering
+    // Banded relative bias is contiguous f32 [rel_extent, n_head, N, ne3].
+    // The indexed single-query variant also supports GQA packing.
     const ggml_tensor * rel = dst->op == GGML_OP_FLASH_ATTN_EXT_BANDED ? dst->src[6] : nullptr;
+    const ggml_tensor * rel_pos = rel ? dst->src[7] : nullptr;
     const uint32_t rel_extent = rel ? (uint32_t) rel->ne[0] : 0;
     // ring buffer K/V: row kv_rot holds the oldest position
     const uint32_t kv_rot = rel ? (uint32_t) ggml_get_op_params_i32(dst, 5) : 0;
@@ -9187,17 +9204,28 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     vk_fa_tuning_params tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, 32, KV, k_type_eff, v_type_eff, f32acc, qk_ratio);
     const uint32_t max_gqa = std::min(tuning_params.block_rows, 32u);
 
-    if (!rel && N <= 8 && qk_ratio > 1 && qk_ratio <= max_gqa &&
-        qk_ratio * nek2 == neq2 && nek2 == nev2 && nem2 <= 1) {
+    // Only the non-flipped coopmat1 shader packs distinct masks for the query heads.
+    const bool try_head_mask_gqa = N == 1 && KV >= 4096 && nem1 == 1 && nem2 == neq2 &&
+                                  ctx->device->architecture == AMD_RDNA4 && tuning_params.path == FA_COOPMAT1;
+    if (rel_pos || (!rel && N <= 8 && qk_ratio > 1 && qk_ratio <= max_gqa &&
+        qk_ratio * nek2 == neq2 && nek2 == nev2 && (nem2 <= 1 || try_head_mask_gqa))) {
+        const auto packed = get_fa_tuning_params(ctx->device, HSK, HSV, qk_ratio, KV, k_type_eff, v_type_eff, f32acc, qk_ratio,
+                                                  !rel_pos && !try_head_mask_gqa);
         // grouped query attention - make the N dimension equal to gqa_ratio, reduce
         // workgroups proportionally in y dimension. The shader will detect gqa_ratio > 1
         // and change addressing calculations to index Q's dimension 2.
-        gqa_ratio = qk_ratio;
-        N = gqa_ratio;
-        workgroups_y /= gqa_ratio;
+        if (nem2 <= 1 || packed.path == FA_COOPMAT1) {
+            gqa_ratio = qk_ratio;
+            N = gqa_ratio;
+            workgroups_y /= gqa_ratio;
+            tuning_params = packed;
+        }
     }
-
-    tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, N, KV, k_type_eff, v_type_eff, f32acc, qk_ratio);
+    if (gqa_ratio == 1) {
+        tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, N, KV, k_type_eff, v_type_eff, f32acc, qk_ratio);
+    }
+    const bool gqa_head_mask = gqa_ratio > 1 && nem2 > 1;
+    GGML_ASSERT(!rel_pos || (gqa_ratio > 1 && tuning_params.path == FA_COOPMAT1 && !tuning_params.flip));
 
     float scale         = 1.0f;
     float max_bias      = 0.0f;
@@ -9223,7 +9251,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         return (t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_BF16) ||
                (t->nb[1] | t->nb[2] | t->nb[3]) % (4 * sizeof(ggml_fp16_t)) == 0;
     };
-    const bool use_sparse = !disable_sparse && !rel && n_kv_max > 0 && mask &&
+    const bool use_sparse = !disable_sparse && !rel && !gqa_head_mask && n_kv_max > 0 && mask &&
                             max_bias == 0.0f && logit_softcap == 0.0f &&
                             (tuning_params.path != FA_COOPMAT2 || (sparse_gather_aligned(k) && sparse_gather_aligned(v))) &&
                             nem0 == KV &&
@@ -9285,7 +9313,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     bool use_mask_opt = mask && !use_sparse && nem1 >= 32 && nem0 * nem1 > 32768 && nem0 >= tuning_params.block_cols * 16
                         && (ctx->device->architecture != vk_device_architecture::AMD_GCN || HSK > 256 || HSV > 256);
     vk_fa_pipeline_state fa_pipeline_state = get_fa_pipeline_state(ctx->device, tuning_params, HSK, HSV, aligned, f32acc,
-                                                                   mask != nullptr, use_mask_opt, logit_softcap != 0, use_sparse, k_type_eff, v_type_eff, rel_extent);
+                                                                   mask != nullptr, use_mask_opt, logit_softcap != 0, use_sparse, gqa_head_mask,
+                                                                   k_type_eff, v_type_eff, rel_extent, rel_pos != nullptr);
 
     vk_pipeline pipeline = nullptr;
 
@@ -9520,6 +9549,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     vk_subbuffer sinks_buf = sinks ? ggml_vk_tensor_subbuffer(ctx, sinks) : q_buf;
     vk_subbuffer mask_opt_buf = use_mask_opt ? ggml_vk_subbuffer(ctx, ctx->prealloc_y, 0) : q_buf;
     vk_subbuffer sparse_buf = use_sparse ? ggml_vk_subbuffer(ctx, ctx->prealloc_y, 0) : q_buf;
+    if (rel_pos) {
+        sparse_buf = ggml_vk_tensor_subbuffer(ctx, rel_pos);
+    }
     vk_subbuffer rel_buf = rel ? ggml_vk_tensor_subbuffer(ctx, rel) : q_buf;
     if (use_mask_opt || use_sparse) {
         // the mask opt bits and the sparse index list overwrite a matmul input converted into prealloc_y
@@ -17077,6 +17109,23 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 }
                 if ((op->src[1]->type == GGML_TYPE_BF16) != (op->src[2]->type == GGML_TYPE_BF16)) {
                     return false;
+                }
+                if (op->src[7]) {
+                    const auto * q = op->src[0];
+                    const auto * k = op->src[1];
+                    const auto * v = op->src[2];
+                    const auto * mask = op->src[3];
+                    const uint32_t ratio = q->ne[2] / k->ne[2];
+                    if (device->architecture != AMD_RDNA4 || q->ne[1] != 1 || q->ne[3] != 1 ||
+                        ratio < 2 || ratio > 32 || ratio * k->ne[2] != q->ne[2] || k->ne[2] != v->ne[2] ||
+                        (mask && (mask->ne[1] != 1 || mask->ne[2] != 1))) {
+                        return false;
+                    }
+                    const bool f32acc = !device->fp16 || !ggml_vk_prec_allows_f16acc(ggml_prec_get_acc(op)) || k->type == GGML_TYPE_BF16;
+                    const auto packed = get_fa_tuning_params(device, HSK, HSV, ratio, k->ne[1], k->type, v->type, f32acc, ratio, false);
+                    if (packed.path != FA_COOPMAT1 || ratio > packed.block_rows) {
+                        return false;
+                    }
                 }
                 if (!coopmat2 && !(device->subgroup_shuffle && device->subgroup_vote)) {
                     // scalar/coopmat1 FA uses subgroupShuffle/subgroupAll

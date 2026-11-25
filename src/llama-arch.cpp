@@ -294,6 +294,7 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_LOOP_COUNT,                        "%s.loop.count"                        },
     { LLM_KV_LOOP_GATE_RANK,                    "%s.loop.gate_rank"                    },
     { LLM_KV_LOOP_VARYING,                      "%s.loop.varying"                      },
+    { LLM_KV_LOOP_KV_CACHE_MODE,                "%s.loop.kv_cache_mode"                },
     { LLM_KV_LOOP_CORE_START,                   "%s.loop.core_start"                   },
     { LLM_KV_LOOP_CORE_END,                     "%s.loop.core_end"                     },
     { LLM_KV_METIS_PASS_COUNT,                  "%s.metis.pass_count"                  },
