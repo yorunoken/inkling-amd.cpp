@@ -1415,10 +1415,18 @@ struct ggml_backend_vk_context {
     // hot expert cache: decode reads system memory weights through sparse mirrors; hot experts' pages live in a VRAM pool
     struct {
         size_t page_size = 0;
-        uint32_t n_pages = 0;
-        vk_buffer pool;
+        uint32_t mem_type_bits = 0;
+        // memory that holds cache pages, bound at offset 0: the dedicated pool (kind 0), prefill staging slots (kind 1)
+        // and compute buffers (kind 2). A graph's own range of kinds 1 and 2 (block) is evicted before it runs.
+        std::vector<vk_buffer> bufs;
+        std::vector<int> buf_kind;
+        std::vector<size_t> buf_block;
+        std::vector<size_t> buf_seen;                                                        // decode graphs' end
+        std::vector<std::pair<uint32_t, size_t>> pages;                                      // (buf, offset)
         std::vector<uint32_t> free_pages;
-        std::map<std::pair<ggml_backend_vk_buffer_context *, uint64_t>, uint32_t> resident; // mirror page -> pool page
+        std::map<std::pair<ggml_backend_vk_buffer_context *, uint64_t>, uint32_t> resident; // mirror page -> page
+        bool refill = false;
+        bool initialized = false;
         std::map<std::pair<const ggml_tensor *, int32_t>, float> score;                     // (weight, expert) -> recent picks
         vk_buffer readback;
         std::vector<std::pair<const ggml_tensor *, uint32_t>> pending;                     // weight, readback slot

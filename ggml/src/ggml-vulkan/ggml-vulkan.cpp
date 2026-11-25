@@ -8592,7 +8592,8 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
             d_Qx = ctx->stage_buf;
             qx_buf_offset = 0;
         } else {
-            d_Qx = src0_buf_ctx->dev_buffer;
+            // a system memory weight that was not staged: read it through the hot expert cache when there is one
+            d_Qx = src0_buf_ctx->mirror ? src0_buf_ctx->mirror : src0_buf_ctx->dev_buffer;
             qx_buf_offset = vk_tensor_offset(src0) + src0->view_offs;
         }
         GGML_ASSERT(d_Qx != nullptr);
@@ -16030,25 +16031,87 @@ static void ggml_vk_ec_bind(ggml_backend_vk_context * ctx, const vk_buffer & mir
     ctx->device->device.resetFences({ ctx->fence });
 }
 
+// A big MUL_MAT_ID reads (nearly) every expert of its weight: copy a system memory weight to VRAM first. Smaller batches
+// read only their routed experts, in place or from the hot expert cache.
+static bool ggml_vk_stage_node(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int i) {
+    static const int64_t min_tokens = getenv("GGML_VK_EXPERT_STAGE_MIN") ? std::stoll(getenv("GGML_VK_EXPERT_STAGE_MIN")) : 128;
+    const ggml_tensor * node = cgraph->nodes[i];
+    return node->op == GGML_OP_MUL_MAT_ID && node->src[0]->buffer &&
+           node->src[0]->buffer->buft == &ctx->device->buffer_type_system &&
+           !ggml_vk_use_mul_mat_vec_id(cgraph, i) && node->src[2]->ne[1] >= min_tokens;
+}
+
+// memory that can hold cache pages: whole 64 KiB pages of a buffer bound at memory offset 0
+static void ggml_vk_ec_add_buf(ggml_backend_vk_context * ctx, const vk_buffer & buf, int kind) {
+    auto & ec = ctx->ec;
+    if (!ec.initialized || !buf || buf->memory_type_index >= 32 || !(ec.mem_type_bits & (1u << buf->memory_type_index))) {
+        return;
+    }
+    for (const auto & b : ec.bufs) {
+        if (b == buf) {
+            return;
+        }
+    }
+    const uint32_t bi = (uint32_t) ec.bufs.size();
+    ec.bufs.push_back(buf);
+    ec.buf_kind.push_back(kind);
+    ec.buf_block.push_back(kind == 0 ? 0 : buf->size);
+    ec.buf_seen.push_back(0);
+    for (size_t off = 0; off + ec.page_size <= buf->size; off += ec.page_size) {
+        ec.free_pages.push_back((uint32_t) ec.pages.size());
+        ec.pages.push_back({ bi, off });
+    }
+}
+
+// a buffer about to be freed leaves the cache: its resident pages go back to host pages
+static void ggml_vk_ec_drop_buf(ggml_backend_vk_context * ctx, const vk_buffer & buf) {
+    auto & ec = ctx->ec;
+    for (uint32_t bi = 0; bi < ec.bufs.size(); bi++) {
+        if (!buf || ec.bufs[bi] != buf) {
+            continue;
+        }
+        const size_t P = ec.page_size;
+        std::map<ggml_backend_vk_buffer_context *, std::vector<vk::SparseMemoryBind>> binds;
+        for (auto it = ec.resident.begin(); it != ec.resident.end();) {
+            if (ec.pages[it->second].first == bi) {
+                binds[it->first.first].push_back({ it->first.second * P, P, it->first.first->dev_buffer->device_memory, it->first.second * P });
+                it = ec.resident.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (!binds.empty()) {
+            ggml_vk_synchronize(ctx);
+            for (auto & [bc, b] : binds) {
+                ggml_vk_ec_bind(ctx, bc->mirror, b);
+            }
+        }
+        ec.free_pages.erase(std::remove_if(ec.free_pages.begin(), ec.free_pages.end(),
+            [&](uint32_t pg) { return ec.pages[pg].first == bi; }), ec.free_pages.end());
+        ec.bufs[bi].reset();
+    }
+}
+
 static bool ggml_vk_ec_init(ggml_backend_vk_context * ctx, ggml_backend_vk_buffer_context * buf_ctx) {
     auto & ec = ctx->ec;
     if (ec.failed) {
         return false;
     }
-    if (buf_ctx->mirror && ec.pool) {
+    if (buf_ctx->mirror) {
         return true;
     }
+    // MiB of dedicated VRAM; prefill-only memory (staging slots, compute buffers) is lent to the cache too
     const char * mb_env = getenv("GGML_VK_EXPERT_CACHE_MB");
-    const size_t budget = mb_env ? std::stoull(mb_env) << 20 : 0;
     vk_device & device = ctx->device;
     const vk_buffer & sys = buf_ctx->dev_buffer;
-    if (budget == 0 || sys->size % 65536 != 0) {
-        if (budget != 0) {
+    if (!mb_env || sys->size % 65536 != 0) {
+        if (mb_env) {
             GGML_LOG_WARN("ggml_vulkan: hot expert cache disabled: system buffer size %zu is not whole 64 KiB pages\n", sys->size);
         }
         ec.failed = true;
         return false;
     }
+    const size_t budget = std::stoull(mb_env) << 20;
 
     try {
         vk_buffer mirror = std::make_shared<vk_buffer_struct>();
@@ -16082,25 +16145,30 @@ static bool ggml_vk_ec_init(ggml_backend_vk_context * ctx, ggml_backend_vk_buffe
         ggml_vk_ec_bind(ctx, mirror, { vk::SparseMemoryBind{ 0, sys->size, sys->device_memory, 0 } });
         buf_ctx->mirror = mirror;
 
-        if (!ec.pool) {
+        if (!ec.initialized) {
             ec.page_size = 65536;
-            ec.n_pages = (uint32_t) (budget / ec.page_size);
-            vk_buffer pool = std::make_shared<vk_buffer_struct>();
-            pool->device = device;
-            pool->size = (size_t) ec.n_pages * ec.page_size;
-            pool->ptr = nullptr;
-            pool->memory_property_flags = mem.memoryTypes[pool_type].propertyFlags;
-            pool->buffer = device->device.createBuffer({ {}, pool->size, vk::BufferUsageFlagBits::eTransferDst | vk::BufferUsageFlagBits::eTransferSrc, vk::SharingMode::eExclusive });
-            pool->device_memory = device->device.allocateMemory({ pool->size, (uint32_t) pool_type });
-            device->device.bindBufferMemory(pool->buffer, pool->device_memory, 0);
-            ec.pool = pool;
-            for (uint32_t i = ec.n_pages; i > 0; i--) {
-                ec.free_pages.push_back(i - 1);
+            ec.mem_type_bits = req.memoryTypeBits;
+            ec.initialized = true;
+            const size_t pool_size = budget / ec.page_size * ec.page_size;
+            if (pool_size > 0) {
+                vk_buffer pool = std::make_shared<vk_buffer_struct>();
+                pool->device = device;
+                pool->size = pool_size;
+                pool->ptr = nullptr;
+                pool->memory_property_flags = mem.memoryTypes[pool_type].propertyFlags;
+                pool->memory_type_index = (uint32_t) pool_type;
+                pool->buffer = device->device.createBuffer({ {}, pool->size, vk::BufferUsageFlagBits::eTransferDst | vk::BufferUsageFlagBits::eTransferSrc, vk::SharingMode::eExclusive });
+                pool->device_memory = device->device.allocateMemory({ pool->size, (uint32_t) pool_type });
+                device->device.bindBufferMemory(pool->buffer, pool->device_memory, 0);
+                ggml_vk_ec_add_buf(ctx, pool, 0);
+            }
+            for (size_t s = 0; s < ctx->stage_slots.size(); s++) {
+                ggml_vk_ec_add_buf(ctx, ctx->stage_slots[s], 1);
             }
             ec.readback = ggml_vk_create_buffer_check(device, 256 * 64 * sizeof(int32_t),
                 vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
                 vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
-            GGML_LOG_INFO("ggml_vulkan: hot expert cache of %zu MiB\n", pool->size >> 20);
+            GGML_LOG_INFO("ggml_vulkan: hot expert cache: %zu MiB dedicated, plus idle staging and compute buffer memory\n", pool_size >> 20);
         }
     } catch (const std::exception & e) {
         GGML_LOG_WARN("ggml_vulkan: hot expert cache disabled: %s\n", e.what());
@@ -16108,6 +16176,80 @@ static bool ggml_vk_ec_init(ggml_backend_vk_context * ctx, ggml_backend_vk_buffe
         return false;
     }
     return true;
+}
+
+// Before a graph runs: lend it the memory it needs. Cache pages in staging slots (a prefill graph) and below the graph's
+// end in each compute buffer go back to host pages; compute buffers ggml has freed leave the cache.
+static void ggml_vk_ec_prepare(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, bool staging) {
+    auto & ec = ctx->ec;
+    if (!ec.initialized) {
+        return;
+    }
+    std::map<const vk_buffer_struct *, size_t> end;
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        for (int s = -1; s < GGML_MAX_SRC; s++) {
+            const ggml_tensor * t = s < 0 ? node : node->src[s];
+            if (!t || !t->buffer || t->buffer->buft != &ctx->device->buffer_type ||
+                ggml_backend_buffer_get_usage(t->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+                continue;
+            }
+            const vk_buffer & b = ((ggml_backend_vk_buffer_context *) t->buffer->context)->dev_buffer;
+            const ggml_tensor * base = t->view_src ? t->view_src : t;
+            size_t & e = end[b.get()];
+            e = std::max(e, vk_tensor_offset(base) + ggml_nbytes(base));
+            if (getenv("GGML_VK_EXPERT_CACHE_BORROW") == nullptr || atoi(getenv("GGML_VK_EXPERT_CACHE_BORROW")) != 0) {
+                ggml_vk_ec_add_buf(ctx, b, 2);
+            }
+        }
+    }
+    std::vector<bool> dead(ec.bufs.size(), false);
+    for (size_t bi = 0; bi < ec.bufs.size(); bi++) {
+        if (!ec.bufs[bi]) {
+            continue;
+        }
+        if (ec.buf_kind[bi] == 1) {
+            ec.buf_block[bi] = staging ? ec.bufs[bi]->size : 0;
+        } else if (ec.buf_kind[bi] == 2) {
+            dead[bi] = ec.bufs[bi].use_count() == 1;
+            auto it = end.find(ec.bufs[bi].get());
+            const size_t e = it == end.end() ? 0 : it->second;
+            // decode graphs (and their splits) keep the largest end seen, so pages do not move between splits
+            if (!staging) {
+                ec.buf_seen[bi] = std::max(ec.buf_seen[bi], e);
+            }
+            ec.buf_block[bi] = dead[bi] ? ec.bufs[bi]->size : std::max(e, staging ? 0 : ec.buf_seen[bi]);
+        }
+    }
+
+    const size_t P = ec.page_size;
+    std::map<ggml_backend_vk_buffer_context *, std::vector<vk::SparseMemoryBind>> binds;
+    for (auto it = ec.resident.begin(); it != ec.resident.end();) {
+        const auto [bi, off] = ec.pages[it->second];
+        if (off < ec.buf_block[bi]) {
+            auto * bc = it->first.first;
+            const uint64_t p = it->first.second;
+            binds[bc].push_back({ p * P, P, bc->dev_buffer->device_memory, p * P });
+            ec.free_pages.push_back(it->second);
+            it = ec.resident.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (!binds.empty()) {
+        ggml_vk_synchronize(ctx);
+        for (auto & [bc, b] : binds) {
+            ggml_vk_ec_bind(ctx, bc->mirror, b);
+        }
+        ec.refill = true;
+    }
+    for (size_t bi = 0; bi < ec.bufs.size(); bi++) {
+        if (dead[bi]) {
+            ec.free_pages.erase(std::remove_if(ec.free_pages.begin(), ec.free_pages.end(),
+                [&](uint32_t pg) { return ec.pages[pg].first == bi; }), ec.free_pages.end());
+            ec.bufs[bi].reset();
+        }
+    }
 }
 
 // count the picks the last decode graphs read back, then every few tokens move the cache to the current top experts
@@ -16140,8 +16282,24 @@ static void ggml_vk_ec_update(ggml_backend_vk_context * ctx) {
 
     static const uint32_t interval = getenv("GGML_VK_EXPERT_CACHE_INTERVAL") ? std::stoul(getenv("GGML_VK_EXPERT_CACHE_INTERVAL")) : 16;
     static const float decay = getenv("GGML_VK_EXPERT_CACHE_DECAY") ? std::stof(getenv("GGML_VK_EXPERT_CACHE_DECAY")) : 0.85f;
-    if (++ec.tokens % interval != 0) {
+    if (++ec.tokens % interval != 0 && !ec.refill) {
         return;
+    }
+    ec.refill = false;
+
+    // pages a graph may still use (prepare evicted them) are not handed out
+    std::vector<uint32_t> usable;
+    for (uint32_t pg : ec.free_pages) {
+        const auto [bi, off] = ec.pages[pg];
+        if (ec.bufs[bi] && off >= ec.buf_block[bi]) {
+            usable.push_back(pg);
+        }
+    }
+    const size_t n_pages = usable.size() + ec.resident.size();
+    static size_t n_pages_max = 0;
+    if (n_pages > n_pages_max) {
+        n_pages_max = n_pages;
+        GGML_LOG_INFO("ggml_vulkan: hot expert cache can use %zu MiB\n", n_pages * ec.page_size >> 20);
     }
 
     const size_t P = ec.page_size;
@@ -16162,7 +16320,7 @@ static void ggml_vk_ec_update(ggml_backend_vk_context * ctx) {
         for (uint64_t p = p0; p <= p1; p++) {
             extra += !want.count({ bc, p });
         }
-        if (want.size() + extra > ec.n_pages) {
+        if (want.size() + extra > n_pages) {
             continue;
         }
         for (uint64_t p = p0; p <= p1; p++) {
@@ -16181,6 +16339,7 @@ static void ggml_vk_ec_update(ggml_backend_vk_context * ctx) {
         const uint64_t p = it->first.second;
         binds[bc].push_back({ p * P, P, bc->dev_buffer->device_memory, p * P });
         ec.free_pages.push_back(it->second);
+        usable.push_back(it->second);
         it = ec.resident.erase(it);
     }
     for (auto & [bc, b] : binds) {
@@ -16188,23 +16347,29 @@ static void ggml_vk_ec_update(ggml_backend_vk_context * ctx) {
     }
     binds.clear();
 
-    std::sort(ec.free_pages.begin(), ec.free_pages.end(), std::greater<uint32_t>());
-    std::map<ggml_backend_vk_buffer_context *, std::vector<vk::BufferCopy>> copies;
+    // hand out pages in (buffer, offset) order, so runs stay contiguous in both buffer and memory
+    std::sort(usable.begin(), usable.end(), [&](uint32_t a, uint32_t b) { return ec.pages[a] > ec.pages[b]; });
+    std::map<std::pair<ggml_backend_vk_buffer_context *, uint32_t>, std::vector<vk::BufferCopy>> copies;
+    std::set<uint32_t> taken;
     for (const auto & key : want) {
-        if (ec.resident.count(key) || ec.free_pages.empty()) {
+        if (ec.resident.count(key) || usable.empty()) {
             continue;
         }
-        const uint32_t pp = ec.free_pages.back();
-        ec.free_pages.pop_back();
-        ec.resident[key] = pp;
-        copies[key.first].push_back({ key.second * P, (size_t) pp * P, P });
-        binds[key.first].push_back({ key.second * P, P, ec.pool->device_memory, (size_t) pp * P });
+        const uint32_t pg = usable.back();
+        usable.pop_back();
+        taken.insert(pg);
+        ec.resident[key] = pg;
+        const auto [bi, off] = ec.pages[pg];
+        copies[{ key.first, bi }].push_back({ key.second * P, off, P });
+        binds[key.first].push_back({ key.second * P, P, ec.bufs[bi]->device_memory, off });
     }
+    ec.free_pages.erase(std::remove_if(ec.free_pages.begin(), ec.free_pages.end(), [&](uint32_t pg) { return taken.count(pg) > 0; }),
+                        ec.free_pages.end());
     if (!copies.empty()) {
         vk_context subctx = ggml_vk_create_temporary_context(ctx->compute_cmd_pool);
         ggml_vk_ctx_begin(ctx->device, subctx);
-        for (const auto & [bc, regions] : copies) {
-            subctx->s->buffer->buf.copyBuffer(bc->dev_buffer->buffer, ec.pool->buffer, regions);
+        for (const auto & [key, regions] : copies) {
+            subctx->s->buffer->buf.copyBuffer(key.first->dev_buffer->buffer, ec.bufs[key.second]->buffer, regions);
         }
         ggml_vk_ctx_end(subctx);
         ggml_vk_submit(subctx, ctx->fence);
@@ -16236,6 +16401,13 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     ctx->do_add_rms_partials = false;
     ctx->do_add_rms_partials_offset_calculation = false;
 
+    {
+        bool staging = false;
+        for (int i = 0; i < cgraph->n_nodes && !ctx->stage_slots.empty(); i++) {
+            staging |= ggml_vk_stage_node(ctx, cgraph, i);
+        }
+        ggml_vk_ec_prepare(ctx, cgraph, staging);
+    }
     ggml_vk_ec_update(ctx);
     if (!ctx->ec.failed) {
         for (int i = 0; i < cgraph->n_nodes; i++) {
@@ -16376,9 +16548,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         size_t stage_size = 0;
         for (int i = 0; i < last_node; i++) {
             const ggml_tensor * node = cgraph->nodes[i];
-            if (node->op == GGML_OP_MUL_MAT_ID && (node->flags & GGML_TENSOR_FLAG_COMPUTE) && !ggml_is_empty(node) &&
-                node->src[0]->buffer && node->src[0]->buffer->buft == &ctx->device->buffer_type_system &&
-                !ggml_vk_use_mul_mat_vec_id(cgraph, i)) {
+            if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) && !ggml_is_empty(node) && ggml_vk_stage_node(ctx, cgraph, i)) {
                 stage_nodes.push_back(i);
                 stage_size = std::max(stage_size, ggml_nbytes(node->src[0]));
             }
@@ -16391,8 +16561,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                     vk::SemaphoreWaitInfo wi{ {}, 1, &ctx->stage_use_sem.s, &ctx->stage_slot_used[s] };
                     VK_CHECK(ctx->device->device.waitSemaphores(wi, UINT64_MAX), "stage slot waitSemaphores", ctx->device);
                 }
+                ggml_vk_ec_drop_buf(ctx, slot);
                 ggml_vk_destroy_buffer(slot);
                 slot = ggml_vk_create_buffer_device(ctx->device, stage_size);
+                ggml_vk_ec_add_buf(ctx, slot, 1);
             }
         }
     }
