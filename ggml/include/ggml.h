@@ -1239,6 +1239,15 @@ extern "C" {
             float                 beta,
             float                 lb);
 
+    // situ_split with a and b multiplied by scale first: one F32 value per row of a, e.g. a per-expert weight scale
+    GGML_API struct ggml_tensor * ggml_situ_split_scaled(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            struct ggml_tensor  * scale,
+            float                 beta,
+            float                 lb);
+
     // normalize along rows
     GGML_API struct ggml_tensor * ggml_norm(
             struct ggml_context * ctx,

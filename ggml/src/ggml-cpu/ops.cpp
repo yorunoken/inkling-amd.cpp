@@ -3728,6 +3728,8 @@ static void ggml_compute_forward_situ_impl(
     const int32_t swapped = ggml_get_op_params_i32(dst, 1);
     const float beta = ggml_get_op_params_f32(dst, 2);
     const float lb   = ggml_get_op_params_f32(dst, 3);
+    // optional per-row scale of both inputs (ggml_situ_split_scaled)
+    const float * scale = dst->src[2] ? (const float *) dst->src[2]->data : nullptr;
 
     const int dr = (nr + nth - 1)/nth;
     const int ir0 = dr*ith;
@@ -3743,9 +3745,10 @@ static void ggml_compute_forward_situ_impl(
             src1_p += swapped ? 0 : nc;
         }
 
+        const float s = scale ? scale[i1] : 1.0f;
         for (int k = 0; k < nc; k++) {
-            const float g = type_conversion_table<T>::to_f32(src0_p[k]);
-            const float u = type_conversion_table<T>::to_f32(src1_p[k]);
+            const float g = s*type_conversion_table<T>::to_f32(src0_p[k]);
+            const float u = s*type_conversion_table<T>::to_f32(src1_p[k]);
             const float act = beta*tanhf(g/beta) / (1.0f + expf(-g));
             const float up  = lb > 0.0f ? lb*tanhf(u/lb) : u;
             dst_p[k] = type_conversion_table<T>::from_f32(act*up);

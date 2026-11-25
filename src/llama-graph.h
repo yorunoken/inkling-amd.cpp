@@ -1213,6 +1213,12 @@ struct llm_graph_context {
                      bool   cached = true,
                      bool   apply_w_scale = true) const;
 
+    // the per-expert weight scale w_s ([n_expert]) of each selected expert, [1, n_expert_used, n_tokens]
+    ggml_tensor * build_w_scale_rows(
+              ggml_tensor * w_s,
+              ggml_tensor * ids,
+                  int64_t   n_tokens) const;
+
     // rescale `cur` (the src1 of a matmul) by a power of two, computed from its maximum absolute
     // keep both individual values and Q8 activation block sums within F16 range
     llm_graph_amax_src1 build_amax_src1_f16(

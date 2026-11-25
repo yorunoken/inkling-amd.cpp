@@ -136,6 +136,34 @@ void llama_model_inkling2_loop::post_arch_tensors(llama_model_loader &) {
     }
 }
 
+// the controller weights are BF16-trained but stored as F32: F16 halves their reads (about 10% of a decode token's
+// traffic, as each is read once per pass) and is what the GPU matmul rounds them to anyway
+void llama_model_inkling2_loop::post_load_data() {
+    llama_model_inkling2::post_load_data();
+
+    std::vector<ggml_tensor **> slots;
+    std::vector<const ggml_tensor *> like;
+    std::vector<std::vector<float>> data;
+    for (auto & l : loop_layers) {
+        for (int c = 0; c < LOOP_CTRL_COUNT; ++c) {
+            for (ggml_tensor ** w : { &l.ctrl_down[c], &l.ctrl_gain[c], &l.ctrl_forget[c] }) {
+                if (!*w || (*w)->type != GGML_TYPE_F32 || !ggml_is_contiguous(*w)) {
+                    continue;
+                }
+                std::vector<float> v(ggml_nelements(*w));
+                ggml_backend_tensor_get(*w, v.data(), 0, ggml_nbytes(*w));
+                slots.push_back(w);
+                like.push_back(*w);
+                data.push_back(std::move(v));
+            }
+        }
+    }
+    const auto f16 = make_derived_f32(like, data, ".f16", GGML_TYPE_F16);
+    for (size_t i = 0; i < slots.size(); ++i) {
+        *slots[i] = f16[i];
+    }
+}
+
 // legacy layout: the message queries of core layer i are rows [res[2i], kv[2i], kv[2i+1], res[2i+1]] (q, k, v, ffn)
 ggml_tensor * llama_model_inkling2_loop::graph::legacy_query(int i) const {
     const auto & m = static_cast<const llama_model_inkling2_loop &>(model);

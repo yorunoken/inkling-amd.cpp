@@ -16,20 +16,26 @@ void main() {
     const uint src_idx_b = get_boffset() + i23 * p.nb13 + i22 * p.nb12 + i21 * p.nb11 + i20 * p.nb10;
     const uint dst_idx = get_doffset() + i23 * p.nb23 + i22 * p.nb22 + i21 * p.nb21 + i20 * p.nb20;
 
+#ifdef GLU_SCALE
+    const float s = data_s[(i23 * p.ne22 + i22) * p.ne21 + i21];
+#else
+    const float s = 1.0f;
+#endif
+
     if (p.mode == 0) {
         // Default
         const uint offset = (p.ne00 / 2) * p.nb00;
         const uint idx = src_idx_a;
 
-        data_d[dst_idx] = FLOAT_TO_D(op(A_TO_FLOAT(data_a[idx]), A_TO_FLOAT(data_a[idx + offset])));
+        data_d[dst_idx] = FLOAT_TO_D(op(s * A_TO_FLOAT(data_a[idx]), s * A_TO_FLOAT(data_a[idx + offset])));
     } else if (p.mode == 1) {
         // Swapped
         const uint offset = (p.ne00 / 2) * p.nb00;
         const uint idx = src_idx_a;
 
-        data_d[dst_idx] = FLOAT_TO_D(op(A_TO_FLOAT(data_a[idx + offset]), A_TO_FLOAT(data_a[idx])));
+        data_d[dst_idx] = FLOAT_TO_D(op(s * A_TO_FLOAT(data_a[idx + offset]), s * A_TO_FLOAT(data_a[idx])));
     } else {
         // Split
-        data_d[dst_idx] = FLOAT_TO_D(op(A_TO_FLOAT(data_a[src_idx_a]), A_TO_FLOAT(data_b[src_idx_b])));
+        data_d[dst_idx] = FLOAT_TO_D(op(s * A_TO_FLOAT(data_a[src_idx_a]), s * A_TO_FLOAT(data_b[src_idx_b])));
     }
 }

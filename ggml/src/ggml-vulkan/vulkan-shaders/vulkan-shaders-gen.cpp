@@ -1009,6 +1009,9 @@ void process_shaders() {
         for (const std::string op : {"geglu", "reglu", "swiglu", "swiglu_oai", "swiglu_clamp", "geglu_erf", "geglu_quick", "situ"}) {
             string_to_spv(op + "_" + t, op + ".comp", dict);
         }
+        if (t == "f32") {
+            string_to_spv("situ_scaled_f32", "situ.comp", merge_maps(dict, {{"GLU_SCALE", "1"}}));
+        }
         string_to_spv("log_" + t, "log.comp", dict);
         string_to_spv("scale_" + t, "scale.comp", merge_maps(dict, {{"FLOAT_TYPE", "float"}}));
 

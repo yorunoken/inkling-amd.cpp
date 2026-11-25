@@ -2530,8 +2530,9 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
 }
 
 std::vector<ggml_tensor *> llama_model::make_derived_f32(const std::vector<const ggml_tensor *> & like,
-        const std::vector<std::vector<float>> & data, const char * suffix) {
+        const std::vector<std::vector<float>> & data, const char * suffix, ggml_type type) {
     GGML_ASSERT(like.size() == data.size());
+    GGML_ASSERT(type == GGML_TYPE_F32 || type == GGML_TYPE_F16);
     std::vector<ggml_tensor *> out(like.size(), nullptr);
 
     // one context and buffer per buffer type
@@ -2561,7 +2562,7 @@ std::vector<ggml_tensor *> llama_model::make_derived_f32(const std::vector<const
         }
         for (size_t i : idxs) {
             const int64_t columns = like[i]->ne[0];
-            out[i] = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, columns, data[i].size()/columns);
+            out[i] = ggml_new_tensor_2d(ctx.get(), type, columns, data[i].size()/columns);
             ggml_format_name(out[i], "%s%s", like[i]->name, suffix);
         }
         ggml_backend_buffer_ptr buffer { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft) };
@@ -2569,8 +2570,15 @@ std::vector<ggml_tensor *> llama_model::make_derived_f32(const std::vector<const
             throw std::runtime_error(format("unable to allocate the %s derived weight buffer", ggml_backend_buft_name(buft)));
         }
         ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        std::vector<ggml_fp16_t> f16;
         for (size_t i : idxs) {
-            ggml_backend_tensor_set(out[i], data[i].data(), 0, data[i].size()*sizeof(float));
+            if (type == GGML_TYPE_F16) {
+                f16.resize(data[i].size());
+                ggml_fp32_to_fp16_row(data[i].data(), f16.data(), (int64_t) f16.size());
+                ggml_backend_tensor_set(out[i], f16.data(), 0, f16.size()*sizeof(ggml_fp16_t));
+            } else {
+                ggml_backend_tensor_set(out[i], data[i].data(), 0, data[i].size()*sizeof(float));
+            }
         }
         std::vector<ggml_backend_buffer_ptr> buffers;
         buffers.emplace_back(std::move(buffer));

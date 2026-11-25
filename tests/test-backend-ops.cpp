@@ -2454,17 +2454,19 @@ struct test_situ : public test_case {
     int v; // view (1 : non-contiguous a)
     float beta;
     float lb;
+    bool scaled; // ggml_situ_split_scaled: one scale per row
 
     std::string vars() override {
-        return VARS_TO_STR5(type, ne_a, v, beta, lb);
+        return VARS_TO_STR6(type, ne_a, v, beta, lb, scaled);
     }
 
     test_situ(ggml_type type = GGML_TYPE_F32,
                     std::array<int64_t, 4> ne_a = {128, 2, 2, 2},
                     int v = 0,
                     float beta = 4.0f,
-                    float lb = 25.0f)
-        : type(type), ne_a(ne_a), v(v), beta(beta), lb(lb) {}
+                    float lb = 25.0f,
+                    bool scaled = false)
+        : type(type), ne_a(ne_a), v(v), beta(beta), lb(lb), scaled(scaled) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a;
@@ -2494,7 +2496,14 @@ struct test_situ : public test_case {
             ggml_set_name(b, "b");
         }
 
-        ggml_tensor * out = ggml_situ_split(ctx, a, b, beta, lb);
+        ggml_tensor * out;
+        if (scaled) {
+            ggml_tensor * s = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, ne_a[1], ne_a[2], ne_a[3]);
+            ggml_set_name(s, "scale");
+            out = ggml_situ_split_scaled(ctx, a, b, s, beta, lb);
+        } else {
+            out = ggml_situ_split(ctx, a, b, beta, lb);
+        }
         ggml_set_name(out, "out");
 
         return out;
@@ -12084,6 +12093,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             for (float lb : {0.0f, 25.0f}) {
                 test_cases.emplace_back(new test_situ(type, { 128, 2, 2, 2 }, v, 4.0f, lb));
                 test_cases.emplace_back(new test_situ(type, { 1152, 8, 33, 1 }, v, 4.0f, lb));
+                if (type == GGML_TYPE_F32) {
+                    test_cases.emplace_back(new test_situ(type, { 128, 2, 2, 2 }, v, 4.0f, lb, true));
+                    test_cases.emplace_back(new test_situ(type, { 1152, 8, 33, 1 }, v, 4.0f, lb, true));
+                }
             }
         }
     }

@@ -3968,6 +3968,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     CREATE_GLU(geglu_quick, GEGLU_QUICK)
     CREATE_GLU(situ, SITU)
 #undef CREATE_GLU
+    ggml_vk_create_pipeline(device, device->pipeline_situ_scaled_f32, "situ_scaled_f32", situ_scaled_f32_len, situ_scaled_f32_data, "main", 4, sizeof(vk_op_glu_push_constants), {512, 1, 1}, {}, 1, true);
 
     ggml_vk_create_pipeline(device, device->pipeline_silu_back_f32, "silu_back_f32", silu_back_f32_len, silu_back_f32_data, "main", 3, sizeof(vk_op_push_constants), {512, 1, 1}, {}, 1);
 
@@ -9222,7 +9223,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         }
     }
     if (gqa_ratio == 1) {
-        tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, N, KV, k_type_eff, v_type_eff, f32acc, qk_ratio);
+        // banded: the flipped shader adds the relative bias per element from global memory, the regular one stages it
+        // in shared memory (RX 9060 XT, Inkling 2 at 16k: sliding-window calls 1271 -> 589 us, full 5136 -> 3731 us)
+        tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, N, KV, k_type_eff, v_type_eff, f32acc, qk_ratio, rel == nullptr);
     }
     const bool gqa_head_mask = gqa_ratio > 1 && nem2 > 1;
     GGML_ASSERT(!rel_pos || (gqa_ratio > 1 && tuning_params.path == FA_COOPMAT1 && !tuning_params.flip));
@@ -10963,7 +10966,12 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
     } else if (op == GGML_OP_GLU) {
         // Empty src1 is possible in glu, but the shader needs a buffer
         vk_subbuffer subbuf1 = use_src1 ? src1_buf : src0_buf;
-        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src0_buf, subbuf1, dst_buf }, pc, elements);
+        if (use_src2) {
+            // ggml_situ_split_scaled
+            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src0_buf, subbuf1, dst_buf, src2_buf }, pc, elements);
+        } else {
+            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src0_buf, subbuf1, dst_buf }, pc, elements);
+        }
     } else if (op == GGML_OP_SOFT_MAX) {
         // Empty src1 and src2 is possible in soft_max, but the shader needs a buffer
         vk_subbuffer subbuf1 = use_src1 ? src1_buf : src0_buf;
@@ -12301,7 +12309,14 @@ void ggml_vk_glu(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_t
     const uint32_t src1_type_size = split ? ggml_type_size(src1->type) : src0_type_size;
     const uint32_t dst_type_size  = ggml_type_size(dst->type);
 
-    ggml_vk_op_f32<vk_op_glu_push_constants>(ctx, subctx, src0, src1, nullptr, nullptr, dst, GGML_OP_GLU,
+    // ggml_situ_split_scaled: the per-row scale is read from an aligned binding
+    const ggml_tensor * scale = dst->src[2];
+    if (scale) {
+        GGML_ASSERT(ggml_get_glu_op(dst) == GGML_GLU_OP_SITU && dst->type == GGML_TYPE_F32);
+        ggml_vk_tensor_subbuffer(ctx, scale);
+    }
+
+    ggml_vk_op_f32<vk_op_glu_push_constants>(ctx, subctx, src0, src1, scale, nullptr, dst, GGML_OP_GLU,
         {
             (uint32_t)ggml_nelements(dst),
             (uint32_t)src0->ne[0],
@@ -12325,7 +12340,7 @@ void ggml_vk_glu(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_t
             (uint32_t)dst->ne[2],
             0,
             0, 0, 0, 0, 0, 0,
-        });
+        }, scale ? ctx->device->pipeline_situ_scaled_f32 : nullptr);
 }
 
 void ggml_vk_soft_max(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, ggml_tensor * dst) {
@@ -16972,6 +16987,10 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 case GGML_GLU_OP_GEGLU_QUICK:
                 case GGML_GLU_OP_SWIGLU_CLAMP:
                 case GGML_GLU_OP_SITU:
+                    if (op->src[2] && (ggml_get_glu_op(op) != GGML_GLU_OP_SITU || op->type != GGML_TYPE_F32 ||
+                                       op->src[2]->type != GGML_TYPE_F32 || !ggml_is_contiguous(op->src[2]))) {
+                        return false;
+                    }
                     return ggml_vk_is_float_elementwise(op) && (!op->src[1] || op->src[1]->type == op->type);
                 default:
                     return false;
@@ -18154,7 +18173,8 @@ std::string vk_perf_logger::get_node_fusion_name(const ggml_tensor * node, const
                 ", N=N*OW*OH=" + std::to_string(size_N);
         return fusion_str + name;
     }
-    if (node->op == GGML_OP_RMS_NORM) {
+    if (node->op == GGML_OP_RMS_NORM || node->op == GGML_OP_CONCAT || node->op == GGML_OP_MUL || node->op == GGML_OP_ADD ||
+        node->op == GGML_OP_OUT_PROD || node->op == GGML_OP_CONT || node->op == GGML_OP_GLU) {
         std::string   name    = ggml_op_name(node->op);
         name += "(" + std::to_string(node->ne[0]) + "," + std::to_string(node->ne[1]) + "," + std::to_string(node->ne[2]) + "," + std::to_string(node->ne[3]) + ")";
         return fusion_str + name;

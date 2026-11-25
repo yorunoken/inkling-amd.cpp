@@ -1955,6 +1955,18 @@ llm_graph_amax_src1 llm_graph_context::build_amax_src1_f16(
     return result;
 }
 
+ggml_tensor * llm_graph_context::build_w_scale_rows(
+          ggml_tensor * w_s,
+          ggml_tensor * ids,
+              int64_t   n_tokens) const {
+    const int64_t n_expert = w_s->ne[0];
+    ggml_tensor * s = ggml_reshape_3d(ctx0, w_s, 1, n_expert, 1);
+    if (n_tokens != 1) {
+        s = ggml_repeat_4d(ctx0, s, 1, n_expert, n_tokens, 1);
+    }
+    return ggml_get_rows(ctx0, s, ids);
+}
+
 ggml_tensor * llm_graph_context::build_lora_mm_id(
           ggml_tensor * w,   // ggml_tensor * as
           ggml_tensor * cur, // ggml_tensor * b
@@ -1979,13 +1991,8 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     prec_policy.apply(res);
 
     if (w_s) {
-        const int64_t n_expert = w_s->ne[0];
         const int64_t n_tokens = cur->ne[2];
-        ggml_tensor * s = ggml_reshape_3d(ctx0, w_s, 1, n_expert, 1);
-        if (n_tokens != 1) {
-            s = ggml_repeat_4d(ctx0, s, 1, n_expert, n_tokens, 1);
-        }
-        s = ggml_get_rows(ctx0, s, ids);
+        ggml_tensor * s = build_w_scale_rows(w_s, ids, n_tokens);
         if (n_tokens == 1 && (model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP)) {
             // Gather the expert scales first so Vulkan can fuse the matvec and multiply.
             ggml_build_forward_expand(gf, s);
@@ -2617,11 +2624,17 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // ids are the selected experts, for the biases and scales
     auto build_experts = [&](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached) {
         ggml_tensor * up = nullptr;
+        // the per-expert gate/up scale, when the SITU activation applies it (one pass less over the expert outputs)
+        ggml_tensor * gate_up_s = nullptr;
 
         if (gate_up_exps) {
             // merged gate_up path: one mul_mat_id, then split into gate and up views
-            ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, ids, mm_ids, cached); // [n_ff*2, n_expert_used, n_tokens]
+            ggml_tensor * w_s = type_op == LLM_FFN_SITU && !gate_up_exps_b && loras->empty() ? model.get_w_scale(gate_up_exps) : nullptr;
+            ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, ids, mm_ids, cached, w_s == nullptr); // [n_ff*2, n_expert_used, n_tokens]
             cb(gate_up, "ffn_moe_gate_up", il);
+            if (w_s) {
+                gate_up_s = build_w_scale_rows(w_s, ids, gate_up->ne[2]);
+            }
 
             if (gate_up_exps_b) {
                 gate_up = ggml_add_id(ctx0, gate_up, gate_up_exps_b, ids);
@@ -2697,10 +2710,15 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     const float lb   = hparams.situ_linear_beta;
 
                     // one pass where the layer's device has the fused op, else the 9 elementwise ops
-                    ggml_tensor * fused = ggml_situ_split(ctx0, cur, up, beta, lb);
+                    ggml_tensor * fused = gate_up_s ? ggml_situ_split_scaled(ctx0, cur, up, gate_up_s, beta, lb)
+                                                    : ggml_situ_split(ctx0, cur, up, beta, lb);
                     if (moe_dev_supports(fused)) {
                         cur = fused;
                     } else {
+                        if (gate_up_s) {
+                            cur = ggml_mul(ctx0, cur, gate_up_s);
+                            up  = ggml_mul(ctx0, up,  gate_up_s);
+                        }
                         ggml_tensor * act = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f/beta)), beta);
                         act = ggml_mul(ctx0, act, ggml_sigmoid(ctx0, cur));
                         if (lb > 0.0f) {

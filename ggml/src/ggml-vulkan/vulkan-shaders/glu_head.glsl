@@ -9,6 +9,10 @@ layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
 layout (binding = 0) readonly buffer A {A_TYPE data_a[];};
 layout (binding = 1) readonly buffer B {A_TYPE data_b[];};
 layout (binding = 2) writeonly buffer D {D_TYPE data_d[];};
+#ifdef GLU_SCALE
+// one scale per row, applied to both inputs (ggml_situ_split_scaled)
+layout (binding = 3) readonly buffer S {float data_s[];};
+#endif
 
 layout (push_constant) uniform parameter
 {

@@ -1128,9 +1128,9 @@ struct llama_model {
 protected:
     llama_model_params params;
 
-    // Model-owned F32 matrices with the column count and buffer type of like[i].
+    // Model-owned F32 (or F16) matrices with the column count and buffer type of like[i].
     std::vector<ggml_tensor *> make_derived_f32(const std::vector<const ggml_tensor *> & like,
-            const std::vector<std::vector<float>> & data, const char * suffix);
+            const std::vector<std::vector<float>> & data, const char * suffix, ggml_type type = GGML_TYPE_F32);
 
     struct impl;
     std::unique_ptr<impl> pimpl;

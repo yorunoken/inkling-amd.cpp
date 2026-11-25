@@ -3186,6 +3186,21 @@ struct ggml_tensor * ggml_situ_split(
     return result;
 }
 
+struct ggml_tensor * ggml_situ_split_scaled(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * b,
+        struct ggml_tensor  * scale,
+        float                 beta,
+        float                 lb) {
+    GGML_ASSERT(scale->type == GGML_TYPE_F32 && ggml_is_contiguous(scale));
+    GGML_ASSERT(ggml_nelements(scale) == ggml_nrows(a));
+    struct ggml_tensor * result = ggml_situ_split(ctx, a, b, beta, lb);
+    result->src[2] = scale;
+
+    return result;
+}
+
 struct ggml_tensor * ggml_swiglu_clamp(
         struct ggml_context * ctx,
         struct ggml_tensor  * a,
