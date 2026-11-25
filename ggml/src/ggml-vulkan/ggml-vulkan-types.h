@@ -1093,6 +1093,8 @@ struct vk_device_struct {
     vk_buffer sync_staging;
 
     ggml_backend_buffer_type buffer_type;
+    ggml_backend_buffer_type buffer_type_system;
+    ggml_backend_buffer_type_t extra_bufts[2] = {};
 
     bool disable_fusion;
     std::atomic<bool> fusion_stats_enabled {false};
@@ -1134,6 +1136,7 @@ struct vk_buffer_struct {
     vk::Buffer buffer = VK_NULL_HANDLE;
     vk::DeviceMemory device_memory = VK_NULL_HANDLE;
     vk::MemoryPropertyFlags memory_property_flags;
+    uint32_t memory_type_index = UINT32_MAX;
     void * ptr;
     size_t size = 0;
     vk::DeviceAddress bda_addr {};
@@ -1356,6 +1359,8 @@ struct vk_graph_node_plan {
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
 };
 
+struct ggml_backend_vk_buffer_context;
+
 struct ggml_backend_vk_context {
     std::string name;
 
@@ -1399,6 +1404,31 @@ struct ggml_backend_vk_context {
     vk_semaphore transfer_semaphore;
     uint64_t transfer_semaphore_last_submitted {};
 
+    // big-batch MUL_MAT_ID weights in system memory are copied into VRAM slots on the transfer queue first
+    vk_semaphore stage_copy_sem {};
+    vk_semaphore stage_use_sem {};
+    std::vector<vk_buffer> stage_slots;
+    std::vector<uint64_t> stage_slot_used;
+    const ggml_tensor * stage_src = nullptr;
+    vk_buffer stage_buf;
+
+    // hot expert cache: decode reads system memory weights through sparse mirrors; hot experts' pages live in a VRAM pool
+    struct {
+        size_t page_size = 0;
+        uint32_t n_pages = 0;
+        vk_buffer pool;
+        std::vector<uint32_t> free_pages;
+        std::map<std::pair<ggml_backend_vk_buffer_context *, uint64_t>, uint32_t> resident; // mirror page -> pool page
+        std::map<std::pair<const ggml_tensor *, int32_t>, float> score;                     // (weight, expert) -> recent picks
+        vk_buffer readback;
+        std::vector<std::pair<const ggml_tensor *, uint32_t>> pending;                     // weight, readback slot
+        std::vector<uint32_t> pending_n;                                                    // ids per readback slot
+        std::unordered_map<const ggml_tensor *, uint32_t> ids_slot;                         // ids tensor -> slot, this graph
+        uint64_t tokens = 0;
+        uint64_t stat_hits = 0, stat_picks = 0;
+        bool failed = false;
+    } ec;
+
     std::vector<vk_context_ref> tensor_ctxs;
 
     std::vector<vk::DescriptorPool> descriptor_pools;
@@ -1432,6 +1462,8 @@ struct ggml_backend_vk_buffer_context {
     vk_device_ref device;
     vk_buffer dev_buffer;
     std::string name;
+    // system memory buffers: sparse alias of dev_buffer whose pages can be rebound to VRAM (hot expert cache)
+    vk_buffer mirror;
 
     ggml_backend_vk_buffer_context(vk_device_ref device, vk_buffer&& dev_buffer, std::string& name) :
         device(device),
