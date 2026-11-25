@@ -1392,6 +1392,12 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
     std::vector<std::mt19937> draw_rng;
     std::vector<int64_t>      draw_seed; // the seed each generator was last seeded with (-1: reseed)
 
+    // confidence gate (p_min > 0, no confidence head): keep the leading drafts the drafter is sure of, rounded up to
+    // one of these counts, so the target's verify batch takes few shapes and its graph is reused
+    bool has_conf_head = true;
+    std::vector<int32_t> draft_counts;
+    std::vector<float>   draft_p;
+
     common_speculative_impl_draft_dspark(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK)
     {
@@ -1416,14 +1422,17 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
             draw_seed.assign(n_seq, -1);
         }
 
+        // without a confidence head, p_min gates on the drafter's own top-1 probability (greedy drafting only)
         if (this->params.p_min > 0.0f) {
             char buf[16] = {};
-            const bool has_conf =
+            has_conf_head =
                 llama_model_meta_val_str(model_dft, "dflash.has_confidence_head", buf, sizeof(buf)) < 0 ||
                 std::strcmp(buf, "true") == 0;
-            if (!has_conf) {
-                throw std::runtime_error("DSpark draft has no confidence head: please set --spec-draft-p-min 0");
+            const char * env = getenv("LLAMA_SPEC_DSPARK_COUNTS");
+            for (const auto & c : string_split<std::string>(env ? env : "1,3,7", ',')) {
+                draft_counts.push_back(std::stoi(c));
             }
+            std::sort(draft_counts.begin(), draft_counts.end());
         }
 
         LOG_INF("%s: - sample_from_anchor=%s, has_markov_context=%s\n", __func__,
@@ -1602,7 +1611,8 @@ public:
             }
 
             // DSpark: read from the first draft slot, truncate below the confidence threshold
-            const float * conf = params.p_min > 0.0f ? llama_get_embeddings_nextn(ctx_dft) : nullptr;
+            const float * conf = params.p_min > 0.0f && has_conf_head ? llama_get_embeddings_nextn(ctx_dft) : nullptr;
+            draft_p.clear();
             for (int32_t i = i_draft_beg; i < i_draft_end; ++i) {
                 const int32_t idx = beg + i;
 
@@ -1625,6 +1635,22 @@ public:
                 common_sampler_accept(smpl, id, true);
 
                 result.push_back(id);
+                draft_p.push_back(cur_p->data[0].p);
+            }
+
+            if (params.p_min > 0.0f && !has_conf_head && !draft_counts.empty()) {
+                size_t lead = 0;
+                while (lead < draft_p.size() && draft_p[lead] >= params.p_min) {
+                    lead++;
+                }
+                size_t keep = result.size();
+                for (const int32_t c : draft_counts) {
+                    if ((size_t) c >= lead) {
+                        keep = std::min(keep, (size_t) c);
+                        break;
+                    }
+                }
+                result.resize(keep);
             }
 
             if (result.size() < (size_t) params.n_min) {
