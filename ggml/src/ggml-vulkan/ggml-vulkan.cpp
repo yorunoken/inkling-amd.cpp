@@ -16455,6 +16455,7 @@ static void ggml_vk_ec_update(ggml_backend_vk_context * ctx) {
     const auto t_wait = std::chrono::steady_clock::now();
     ggml_vk_synchronize(ctx);
     ec.stat_wait_us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t_wait).count();
+    static const bool stats = getenv("GGML_VK_EXPERT_CACHE_STATS") != nullptr;
     const int32_t * ids = (const int32_t *) ec.readback->ptr;
     for (const auto & [w, slot] : ec.pending) {
         auto * bc = (ggml_backend_vk_buffer_context *) w->buffer->context;
@@ -16462,16 +16463,17 @@ static void ggml_vk_ec_update(ggml_backend_vk_context * ctx) {
             const int32_t e = ids[slot * 64 + k];
             if (e >= 0 && e < w->ne[2]) {
                 ec.score[{ w, e }] += 1.0f;
-                const size_t off = vk_tensor_offset(w) + w->view_offs + (size_t) e * w->nb[2] + w->nb[2] / 2;
-                ec.stat_hits += ec.resident.count({ bc, off / ec.page_size });
+                if (stats) {
+                    const size_t off = vk_tensor_offset(w) + w->view_offs + (size_t) e * w->nb[2] + w->nb[2] / 2;
+                    ec.stat_hits += ec.resident.count({ bc, off / ec.page_size });
+                }
                 ec.stat_picks++;
             }
         }
     }
-    if (ec.stat_picks >= 256 * 96 * 2) {
-        static const bool stats = getenv("GGML_VK_EXPERT_CACHE_STATS") != nullptr;
+    if (stats && ec.stat_picks >= 256 * 96 * 2) {
         const uint64_t n_tok = std::max<uint64_t>(1, ec.tokens - ec.stat_tokens);
-        ggml_log_internal(stats ? GGML_LOG_LEVEL_INFO : GGML_LOG_LEVEL_DEBUG,
+        GGML_LOG_INFO(
             "ggml_vulkan: hot expert cache hit rate %.3f, us/token: %.0f prepare+update (%.0f gpu wait, %.0f copy, %.0f bind) over %llu tokens\n",
             (double) ec.stat_hits / ec.stat_picks, (double) ec.stat_us / n_tok, (double) ec.stat_wait_us / n_tok,
             (double) ec.stat_copy_us / n_tok, (double) ec.stat_bind_us / n_tok, (unsigned long long) n_tok);
@@ -16558,8 +16560,16 @@ static void ggml_vk_ec_update(ggml_backend_vk_context * ctx) {
     }
     binds.clear();
 
-    // hand out pages in (buffer, offset) order, so runs stay contiguous in both buffer and memory
-    std::sort(usable.begin(), usable.end(), [&](uint32_t a, uint32_t b) { return ec.pages[a] > ec.pages[b]; });
+    // hand out pages in (buffer, offset) order, so runs stay contiguous in both buffer and memory; only the pages
+    // handed out need sorting
+    size_t n_needed = 0;
+    for (const auto & [bc, mask] : want) {
+        n_needed += std::count(mask.begin(), mask.end(), uint8_t(1));
+    }
+    GGML_ASSERT(n_needed <= usable.size());
+    std::partial_sort(usable.begin(), usable.begin() + n_needed, usable.end(),
+        [&](uint32_t a, uint32_t b) { return ec.pages[a] < ec.pages[b]; });
+    size_t next_usable = 0;
     std::map<std::pair<ggml_backend_vk_buffer_context *, uint32_t>, std::vector<vk::BufferCopy>> copies;
     std::vector<uint8_t> taken(ec.pages.size());
     for (const auto & [bc, mask] : want) {
@@ -16567,8 +16577,7 @@ static void ggml_vk_ec_update(ggml_backend_vk_context * ctx) {
             if (!mask[p]) {
                 continue;
             }
-            const uint32_t pg = usable.back();
-            usable.pop_back();
+            const uint32_t pg = usable[next_usable++];
             taken[pg] = 1;
             ec.resident[{ bc, p }] = pg;
             const auto [bi, off] = ec.pages[pg];
