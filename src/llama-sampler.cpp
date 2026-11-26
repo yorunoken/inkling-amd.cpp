@@ -21,6 +21,10 @@
 #include <unordered_set>
 #include <stdexcept>
 
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+
 // the ring buffer works similarly to std::deque, but with a fixed capacity
 template<typename T>
 struct ring_buffer {
@@ -1154,6 +1158,86 @@ static const char * llama_sampler_dist_name(const struct llama_sampler * smpl) {
     return sctx->get_name();
 }
 
+#if defined(__SSE2__)
+// exp(x) in 4 lanes for x <= 0 (or -inf): within 1 ulp of expf, 0 below -87
+static inline __m128 llama_exp_nonpos_ps(__m128 x) {
+    const __m128  lo   = _mm_set1_ps(-87.0f);
+    const __m128  keep = _mm_cmpge_ps(x, lo);
+    const __m128  xc   = _mm_max_ps(x, lo);
+    // round to nearest: the argument is <= 0
+    const __m128i n    = _mm_cvttps_epi32(_mm_sub_ps(_mm_mul_ps(xc, _mm_set1_ps(1.44269504088896341f)), _mm_set1_ps(0.5f)));
+    const __m128  nf   = _mm_cvtepi32_ps(n);
+    const __m128  r    = _mm_add_ps(_mm_sub_ps(xc, _mm_mul_ps(nf, _mm_set1_ps(0.693359375f))), _mm_mul_ps(nf, _mm_set1_ps(2.12194440e-4f)));
+    __m128 p = _mm_set1_ps(1.9875691500e-4f);
+    p = _mm_add_ps(_mm_mul_ps(p, r), _mm_set1_ps(1.3981999507e-3f));
+    p = _mm_add_ps(_mm_mul_ps(p, r), _mm_set1_ps(8.3334519073e-3f));
+    p = _mm_add_ps(_mm_mul_ps(p, r), _mm_set1_ps(4.1665795894e-2f));
+    p = _mm_add_ps(_mm_mul_ps(p, r), _mm_set1_ps(1.6666665459e-1f));
+    p = _mm_add_ps(_mm_mul_ps(p, r), _mm_set1_ps(5.0000001201e-1f));
+    p = _mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_mul_ps(p, r), r), r), _mm_set1_ps(1.0f));
+    const __m128 scale = _mm_castsi128_ps(_mm_slli_epi32(_mm_add_epi32(n, _mm_set1_epi32(127)), 23));
+    return _mm_and_ps(keep, _mm_mul_ps(p, scale));
+}
+
+// llama_sampler_dist_apply for large vocabularies: the same softmax and draw, vectorized. A different exp rounding
+// and summation order only change the sampled token when the draw lands within float rounding of a boundary.
+static size_t llama_sample_dist_sse2(llama_token_data_array * cur_p, double rnd) {
+    llama_token_data * d = cur_p->data;
+    const size_t n  = cur_p->size;
+    const size_t n4 = n & ~size_t(3);
+    const auto logits4 = [d](size_t i) { return _mm_set_ps(d[i + 3].logit, d[i + 2].logit, d[i + 1].logit, d[i].logit); };
+
+    float max_l = d[0].logit;
+    if (!cur_p->sorted) {
+        __m128 m = _mm_set1_ps(max_l);
+        for (size_t i = 0; i < n4; i += 4) {
+            m = _mm_max_ps(m, logits4(i));
+        }
+        alignas(16) float t[4];
+        _mm_store_ps(t, m);
+        max_l = std::max(std::max(t[0], t[1]), std::max(t[2], t[3]));
+        for (size_t i = n4; i < n; ++i) {
+            max_l = std::max(max_l, d[i].logit);
+        }
+    }
+
+    const __m128 mx = _mm_set1_ps(max_l);
+    __m128d s0 = _mm_setzero_pd();
+    __m128d s1 = _mm_setzero_pd();
+    alignas(16) float t[4];
+    for (size_t i = 0; i < n4; i += 4) {
+        const __m128 p = llama_exp_nonpos_ps(_mm_sub_ps(logits4(i), mx));
+        _mm_store_ps(t, p);
+        d[i].p = t[0]; d[i + 1].p = t[1]; d[i + 2].p = t[2]; d[i + 3].p = t[3];
+        s0 = _mm_add_pd(s0, _mm_cvtps_pd(p));
+        s1 = _mm_add_pd(s1, _mm_cvtps_pd(_mm_movehl_ps(p, p)));
+    }
+    alignas(16) double sd[2];
+    _mm_store_pd(sd, _mm_add_pd(s0, s1));
+    double sum = sd[0] + sd[1];
+    for (size_t i = n4; i < n; ++i) {
+        d[i].p = _mm_cvtss_f32(llama_exp_nonpos_ps(_mm_set1_ps(d[i].logit - max_l)));
+        sum += d[i].p;
+    }
+
+    const double tgt = sum*rnd;
+    double run = 0.0;
+    size_t sel = n - 1;
+    for (size_t i = 0; i < n; ++i) {
+        run += d[i].p;
+        if (run >= tgt) {
+            sel = i;
+            break;
+        }
+    }
+    const float inv = (float) (1.0/sum);
+    for (size_t i = 0; i < n; ++i) {
+        d[i].p *= inv;
+    }
+    return sel;
+}
+#endif
+
 static void llama_sampler_dist_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
     auto * ctx = (llama_sampler_dist *) smpl->ctx;
 
@@ -1173,6 +1257,14 @@ static void llama_sampler_dist_apply(struct llama_sampler * smpl, llama_token_da
         cur_p->data[0].p = 1.0f;
         return;
     }
+
+#if defined(__SSE2__)
+    // a full vocabulary (no top-k): the scalar exp pass below costs ~1 ms per token at 200k entries
+    if (cur_p->size >= 4096) {
+        cur_p->selected = (int64_t) llama_sample_dist_sse2(cur_p, dist(ctx->rng));
+        return;
+    }
+#endif
 
     // max logit for numerical stability
     float max_l = cur_p->data[0].logit;
