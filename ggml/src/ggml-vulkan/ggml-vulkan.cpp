@@ -16319,6 +16319,9 @@ static void ggml_vk_ec_prepare(ggml_backend_vk_context * ctx, const ggml_cgraph 
     if (!ec.initialized) {
         return;
     }
+    if (staging) {
+        ec.since_prompt = 0; // a prompt: the routing may change, refresh often again
+    }
     auto & end = ec.graph_end;
     bool kv_grew = false;
     // A scheduler split gets a new UID whenever its storage is assigned again.
@@ -16485,11 +16488,17 @@ static void ggml_vk_ec_update(ggml_backend_vk_context * ctx) {
     ec.pending_n.clear();
     ec.ids_slot.clear();
 
-    static const uint32_t interval = getenv("GGML_VK_EXPERT_CACHE_INTERVAL") ? std::stoul(getenv("GGML_VK_EXPERT_CACHE_INTERVAL")) : 16;
+    // refresh often while a new prompt warms the cache, then rarely: once it holds nearly every hot expert, each
+    // refresh mostly swaps experts near the cut-off back and forth
+    static const uint32_t interval      = getenv("GGML_VK_EXPERT_CACHE_INTERVAL") ? std::stoul(getenv("GGML_VK_EXPERT_CACHE_INTERVAL")) : 16;
+    static const uint32_t interval_long = getenv("GGML_VK_EXPERT_CACHE_INTERVAL_LONG") ? std::stoul(getenv("GGML_VK_EXPERT_CACHE_INTERVAL_LONG")) : 64;
     static const float decay = getenv("GGML_VK_EXPERT_CACHE_DECAY") ? std::stof(getenv("GGML_VK_EXPERT_CACHE_DECAY")) : 0.85f;
-    if (++ec.tokens % interval != 0 && !ec.refill) {
+    ++ec.tokens;
+    ++ec.since_prompt;
+    if (++ec.since_refresh < (ec.since_prompt < 256 ? interval : interval_long) && !ec.refill) {
         return;
     }
+    ec.since_refresh = 0;
     ec.refill = false;
 
     // pages a graph may still use (prepare evicted them) are not handed out
