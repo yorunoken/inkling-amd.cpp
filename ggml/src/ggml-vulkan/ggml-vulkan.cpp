@@ -14934,11 +14934,27 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
     }
 }
 
+// GGML_VK_GAP_STATS: host time between a synchronize returning and the next graph, and until its first submit
+static struct {
+    bool on = getenv("GGML_VK_GAP_STATS") != nullptr;
+    std::chrono::steady_clock::time_point sync_done, entry;
+    bool have_sync = false, first_pending = false, graph_ran = false;
+    int64_t gap_us = 0, first_us = 0, wait_us = 0, n = 0;
+} vk_gap;
+
 static void ggml_backend_vk_synchronize(ggml_backend_t backend) {
     VK_LOG_DEBUG("ggml_backend_vk_synchronize()");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
 
+    const auto t_wait = std::chrono::steady_clock::now();
     ggml_vk_synchronize(ctx);
+    if (vk_gap.on && vk_gap.graph_ran) {
+        // the first synchronize after a graph: its results are on the host now
+        vk_gap.sync_done = std::chrono::steady_clock::now();
+        vk_gap.wait_us += std::chrono::duration_cast<std::chrono::microseconds>(vk_gap.sync_done - t_wait).count();
+        vk_gap.have_sync = true;
+        vk_gap.graph_ran = false;
+    }
 
     ggml_vk_graph_cleanup(ctx);
 }
@@ -16586,6 +16602,20 @@ static void ggml_vk_ec_update(ggml_backend_vk_context * ctx) {
 static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+    if (vk_gap.on) {
+        vk_gap.graph_ran = true;
+        vk_gap.entry = std::chrono::steady_clock::now();
+        if (vk_gap.have_sync) {
+            vk_gap.gap_us += std::chrono::duration_cast<std::chrono::microseconds>(vk_gap.entry - vk_gap.sync_done).count();
+            vk_gap.have_sync = false;
+            vk_gap.first_pending = true;
+            if (++vk_gap.n % 256 == 0) {
+                GGML_LOG_INFO("ggml_vulkan: gap stats per graph: %.0f us host gap after sync, %.0f us to first submit, %.0f us sync wait\n",
+                    (double) vk_gap.gap_us / 256, (double) vk_gap.first_us / 256, (double) vk_gap.wait_us / 256);
+                vk_gap.gap_us = vk_gap.first_us = vk_gap.wait_us = 0;
+            }
+        }
+    }
 
     ctx->device->diag_cgraph = nullptr;
     ctx->device->diag_prev_start = -1;
@@ -16727,6 +16757,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         first_node_in_batch = true;
         submitted_nodes = 0;
         batch_flops = 0;
+        if (vk_gap.first_pending) {
+            vk_gap.first_us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - vk_gap.entry).count();
+            vk_gap.first_pending = false;
+        }
         if (submit_count < 3) {
             flops_per_submit *= 2;
         }
