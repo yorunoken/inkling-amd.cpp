@@ -4294,6 +4294,52 @@ struct test_row_norm_clip : public test_case {
     }
 };
 
+// Inkling 2's depth mix: rows [stack..., rms_norm(cur)], softmax of their scores against a query, weighted sum
+// (RMS_NORM CONCAT MUL_MAT SOFT_MAX OUT_PROD, one fused op on Vulkan)
+struct test_inkling_mix : public test_case {
+    const int64_t n_embd;
+    const int64_t n_stack;
+    const int64_t n_tokens;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "INKLING_MIX";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR3(n_embd, n_stack, n_tokens);
+    }
+
+    test_inkling_mix(int64_t n_embd = 2304, int64_t n_stack = 3, int64_t n_tokens = 1)
+        : n_embd(n_embd), n_stack(n_stack), n_tokens(n_tokens) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * stack = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_stack, n_tokens);
+        ggml_tensor * cur   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_tensor * query = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, 1);
+        ggml_set_name(stack, "stack");
+        ggml_set_name(cur, "cur");
+        ggml_set_name(query, "query");
+
+        ggml_tensor * normed = ggml_rms_norm(ctx, ggml_reshape_3d(ctx, cur, n_embd, 1, n_tokens), 1e-6f);
+        ggml_tensor * states = ggml_concat(ctx, stack, normed, 1);
+        const int64_t n_rows = n_stack + 1;
+        ggml_tensor * scores = ggml_mul_mat(ctx, ggml_reshape_2d(ctx, states, n_embd, n_rows*n_tokens), query);
+        scores = ggml_soft_max_ext(ctx, ggml_reshape_3d(ctx, scores, n_rows, n_tokens, 1), nullptr, 1.0f/sqrtf(n_embd), 0.0f);
+        ggml_tensor * out = ggml_out_prod(ctx, states, ggml_reshape_3d(ctx, scores, 1, n_rows, n_tokens));
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, -1.f, 1.f);
+        }
+    }
+};
+
 struct test_rms_norm_mul_add : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;
@@ -13013,6 +13059,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_rms_norm    (GGML_TYPE_F32, {4, 1, 1, 65536}, false, 1e-6f, false));
     test_cases.emplace_back(new test_l2_norm     (GGML_TYPE_F32, {4, 1, 65536, 1}, 1e-12f, false, false));
     test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, {4, 1, 65536, 1}, 1e-6f, false, false));
+    for (int64_t n_stack : {1, 2, 5, 7}) {
+        for (int64_t n_tokens : {1, 3}) {
+            test_cases.emplace_back(new test_inkling_mix(2304, n_stack, n_tokens));
+        }
+    }
+    test_cases.emplace_back(new test_inkling_mix(4096, 3, 1));
+    test_cases.emplace_back(new test_inkling_mix(1024, 3, 1)); // not fused: below the fused rms_norm instance
     test_cases.emplace_back(new test_row_norm_clip({128, 24, 1, 1}, 6.0f, false));
     test_cases.emplace_back(new test_row_norm_clip({128, 8, 7, 1}, 6.0f, false));
     test_cases.emplace_back(new test_row_norm_clip({16, 24, 5, 1}, 2.0f, false));

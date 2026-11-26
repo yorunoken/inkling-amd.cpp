@@ -1,0 +1,207 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Fused depth mix of Inkling 2 (attention over the earlier block outputs), one workgroup per token:
+//
+//   normed = rms_norm(cur); states = [stack..., normed]; w = softmax(scale * states^T q); dst = states w
+//   RMS_NORM CONCAT RESHAPE MUL_MAT RESHAPE SOFT_MAX RESHAPE OUT_PROD
+//
+// Every step repeats the arithmetic and reduction order of the shader it replaces on a 64-wide subgroup device,
+// so the result is bit-identical: rms_norm.comp with BLOCK_SIZE 512, the subgroup mat-vec of mul_mat_vec.comp
+// (BLOCK_SIZE 64, 4 columns a step, one subgroupAdd), the soft_max.comp tree over 64 values and out_prod.comp's
+// sequential sum. The host fuses only when the subgroup is 64 wide, n_embd is a multiple of 256 in (2048, 4096] and
+// there are at most 8 rows. All global loads are issued first, so the chain costs one memory round trip.
+
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter
+{
+    uint ne0;      // n_embd
+    uint n_stack;  // stacked rows before the normalized cur
+    uint nbs1;     // stack row stride, in elements
+    uint nbs2;     // stack token stride
+    uint nbc2;     // cur token stride
+    uint nbd2;     // dst token stride
+    float eps;
+    float scale;
+} p;
+
+layout(binding = 0, std430) readonly buffer S { float data_s[]; };
+layout(binding = 1, std430) readonly buffer C { float data_c[]; };
+layout(binding = 2, std430) readonly buffer Q { vec4 data_q[]; };
+layout(binding = 3, std430) readonly buffer S4 { vec4 data_s4[]; };
+layout(binding = 4, std430) writeonly buffer D { float data_d[]; };
+
+const uint MAX_ITERS = 8;  // columns per thread: ne0 <= 4096
+const uint MAX_STEPS = 16; // 256-column mat-vec steps per lane
+const uint MAX_STACK = 7;
+
+shared vec4  normed4[MAX_STEPS*64];
+shared float sumsh[16];
+shared float vals[64];
+shared float weights[MAX_STACK + 1];
+
+void main() {
+    const uint tid    = gl_LocalInvocationID.x;
+    const uint lane   = gl_SubgroupInvocationID;
+    const uint wave   = gl_SubgroupID;
+    const uint token  = gl_WorkGroupID.x;
+    const uint ncols  = p.ne0;
+    const uint steps  = ncols/256;
+    const uint c0     = token*p.nbc2;
+    const uint s0     = token*p.nbs2;
+    const uint n_stack = p.n_stack;
+    const uint n_rows  = n_stack + 1;
+
+    // loads: this thread's columns tid + 512*idx of cur and of every stacked row (rms_norm and out_prod layout),
+    // and for a stacked row's subgroup that row and the query in the mat-vec layout
+    float xc[MAX_ITERS];
+    float sv[MAX_STACK][MAX_ITERS];
+    [[unroll]] for (uint idx = 0; idx < MAX_ITERS; ++idx) {
+        const uint col = tid + 512*idx;
+        xc[idx] = 0.0f;
+        if (col < ncols) {
+            xc[idx] = data_c[c0 + col];
+        }
+        [[unroll]] for (uint k = 0; k < MAX_STACK; ++k) {
+            sv[k][idx] = 0.0f;
+            if (k < n_stack && col < ncols) {
+                sv[k][idx] = data_s[s0 + k*p.nbs1 + col];
+            }
+        }
+    }
+    vec4 qv[MAX_STEPS];
+    vec4 rv[MAX_STEPS];
+    const bool row_wave = wave < n_rows;
+    [[unroll]] for (uint i = 0; i < MAX_STEPS; ++i) {
+        if (row_wave && i < steps) {
+            qv[i] = data_q[i*64 + lane];
+            if (wave < n_stack) {
+                rv[i] = data_s4[(s0 + wave*p.nbs1)/4 + i*64 + lane];
+            }
+        }
+    }
+
+    // rms_norm.comp's sum of squares as instantiated for 5..8 blocks of 512 (the fixed count decides how the
+    // compiler contracts it)
+    float sum = 0.0f;
+    [[unroll]] for (uint col = tid, idx = 0; idx < 8; col += 512, ++idx) {
+        float xi = 0.0f;
+        if (col < ncols) {
+            xi = xc[idx];
+        }
+        sum += xi * xi;
+    }
+    sum = subgroupAdd(sum);
+    if (subgroupElect()) {
+        sumsh[wave] = sum;
+    }
+    barrier();
+    sum = 0.0f;
+    for (uint i = lane; i < gl_NumSubgroups; i += gl_SubgroupSize) {
+        sum += sumsh[i];
+    }
+    sum = subgroupAdd(sum);
+
+    const float mean  = sum / float(ncols);
+    const float scale = inversesqrt(mean + p.eps);
+    float nc[MAX_ITERS];
+    [[unroll]] for (uint idx = 0; idx < MAX_ITERS; ++idx) {
+        nc[idx] = scale * xc[idx];
+    }
+
+    // the stacked rows' scores need no norm: mul_mat_vec.comp's lane partials and one subgroupAdd
+    if (wave < n_stack) {
+        float temp = 0.0f;
+        [[unroll]] for (uint i = 0; i < MAX_STEPS; ++i) {
+            if (i < steps) {
+                temp += dot(rv[i], qv[i]);
+            }
+        }
+        temp = subgroupAdd(temp);
+        if (lane == 0) {
+            weights[wave] = temp;
+        }
+    }
+    // the normalized cur in the mat-vec layout
+    [[unroll]] for (uint idx = 0; idx < MAX_ITERS; ++idx) {
+        const uint col = tid + 512*idx;
+        if (col < ncols) {
+            normed4[col/4][col%4] = nc[idx];
+        }
+    }
+    barrier();
+    if (wave == n_stack) {
+        float temp = 0.0f;
+        [[unroll]] for (uint i = 0; i < MAX_STEPS; ++i) {
+            if (i < steps) {
+                temp += dot(normed4[i*64 + lane], qv[i]);
+            }
+        }
+        temp = subgroupAdd(temp);
+        if (lane == 0) {
+            weights[wave] = temp;
+        }
+    }
+    barrier();
+
+    // soft_max.comp with BLOCK_SIZE 64, in the first subgroup: max and sum reduced as trees over 64 values
+    if (wave == 0) {
+        float v = 0.0f;
+        float max_val = uintBitsToFloat(0xFF800000);
+        if (lane < n_rows) {
+            v = weights[lane] * p.scale;
+            max_val = v;
+        }
+        vals[lane] = max_val;
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        [[unroll]] for (uint s = 32; s > 0; s >>= 1) {
+            if (lane < s) {
+                vals[lane] = max(vals[lane], vals[lane + s]);
+            }
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+        }
+        max_val = vals[0];
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        float e = 0.0f;
+        if (lane < n_rows) {
+            e = exp(v - max_val);
+        }
+        vals[lane] = e;
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        [[unroll]] for (uint s = 32; s > 0; s >>= 1) {
+            if (lane < s) {
+                vals[lane] += vals[lane + s];
+            }
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+        }
+        const float rcpdivisor = 1.0/vals[0];
+        if (lane < n_rows) {
+            weights[lane] = e * rcpdivisor;
+        }
+    }
+    barrier();
+
+    // out_prod.comp: the rows in order
+    [[unroll]] for (uint idx = 0; idx < MAX_ITERS; ++idx) {
+        const uint col = tid + 512*idx;
+        if (col < ncols) {
+            float acc = 0.0f;
+            [[unroll]] for (uint k = 0; k <= MAX_STACK; ++k) {
+                if (k < n_rows) {
+                    const float a = k < n_stack ? sv[k][idx] : nc[idx];
+                    acc += a * weights[k];
+                }
+            }
+            data_d[token*p.nbd2 + col] = acc;
+        }
+    }
+}

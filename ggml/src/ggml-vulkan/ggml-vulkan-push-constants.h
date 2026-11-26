@@ -260,6 +260,14 @@ struct vk_op_control_mix_push_constants {
     uint32_t f_offset; uint32_t g_offset; uint32_t c_offset; uint32_t m_offset; uint32_t d_offset;
 };
 
+struct vk_op_inkling_mix_push_constants {
+    uint32_t ne0;
+    uint32_t n_stack;
+    uint32_t nbs1; uint32_t nbs2; uint32_t nbc2; uint32_t nbd2;
+    float eps;
+    float scale;
+};
+
 struct vk_op_row_norm_clip_push_constants {
     uint32_t ne00;
     uint32_t nbx1; uint32_t nbx2; uint32_t nbx3;

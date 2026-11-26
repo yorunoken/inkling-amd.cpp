@@ -4107,6 +4107,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_pre_gated_f32,  "dsv4_hc_pre_gated_f32",  dsv4_hc_pre_f32_len,  dsv4_hc_pre_f32_data,  "main", 3, sizeof(vk_op_dsv4_hc_pre_push_constants),  {256, 1, 1}, { 256, 1 }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_post_f32,       "dsv4_hc_post_f32",       dsv4_hc_post_f32_len, dsv4_hc_post_f32_data, "main", 5, sizeof(vk_op_dsv4_hc_post_push_constants), {256, 1, 1}, { 256, 1 }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_post_nocomb_f32,"dsv4_hc_post_nocomb_f32",dsv4_hc_post_f32_len, dsv4_hc_post_f32_data, "main", 5, sizeof(vk_op_dsv4_hc_post_push_constants), {256, 1, 1}, { 256, 0 }, 1);
+    if (device->subgroup_arithmetic && device->subgroup_size == 64 &&
+        (!device->subgroup_size_control || (device->subgroup_min_size <= 64 && device->subgroup_max_size >= 64))) {
+        ggml_vk_create_pipeline(device, device->pipeline_inkling_mix_f32, "inkling_mix_f32", inkling_mix_f32_len, inkling_mix_f32_data, "main", 5, sizeof(vk_op_inkling_mix_push_constants), {1, 1, 1}, {}, 1, false, true, device->subgroup_size_control ? 64 : 0);
+    }
     ggml_vk_create_pipeline(device, device->pipeline_control_mix_f32, "control_mix_f32", control_mix_f32_len, control_mix_f32_data, "main", 5, sizeof(vk_op_control_mix_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_row_norm_clip_f32, "row_norm_clip_f32", row_norm_clip_f32_len, row_norm_clip_f32_data, "main", 3, sizeof(vk_op_row_norm_clip_push_constants), {1, 1, 1}, { 64 }, 1);
 
@@ -8209,6 +8213,31 @@ void ggml_vk_dsv4_hc_post(ggml_backend_vk_context * ctx, vk_context& subctx, con
     init_pushconst_tensor_offsets(ctx, pc, x, residual, p_src, comb, dst);
 
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, r_buf, p_buf, c_buf, d_buf }, pc, { n_embd, n_tokens, 1 });
+}
+
+// the fused INKLING_MIX: nodes[i] is the RMS_NORM of cur, nodes[i + 7] the OUT_PROD that is written
+static void ggml_vk_inkling_mix(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_cgraph * cgraph, int node_idx) {
+    const ggml_tensor * rms   = cgraph->nodes[node_idx];
+    const ggml_tensor * cur   = rms->src[0];
+    const ggml_tensor * stack = cgraph->nodes[node_idx + 1]->src[0];
+    const ggml_tensor * query = cgraph->nodes[node_idx + 3]->src[1];
+    const ggml_tensor * smax  = cgraph->nodes[node_idx + 5];
+    ggml_tensor * dst = cgraph->nodes[node_idx + 7];
+
+    vk_pipeline pipeline = ctx->device->pipeline_inkling_mix_f32;
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    vk_op_inkling_mix_push_constants pc = {
+        (uint32_t) cur->ne[0], (uint32_t) stack->ne[1],
+        ggml_vk_nb_elem(stack, 1), ggml_vk_nb_elem(stack, 2), ggml_vk_nb_elem(cur, 2), ggml_vk_nb_elem(dst, 2),
+        ggml_get_op_params_f32(rms, 0), ggml_get_op_params_f32(smax, 0),
+    };
+    init_pushconst_tensor_offsets(ctx, pc, stack, cur, query, nullptr, dst);
+
+    const vk_subbuffer s_buf = ggml_vk_tensor_subbuffer(ctx, stack, true);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+        { s_buf, ggml_vk_tensor_subbuffer(ctx, cur, true), ggml_vk_tensor_subbuffer(ctx, query, true), s_buf, ggml_vk_tensor_subbuffer(ctx, dst, true) },
+        pc, { (uint32_t) dst->ne[2], 1, 1 });
 }
 
 // the fused CONTROL_MIX: nodes[i] is tanh(f), nodes[i + 5] the ADD that is written
@@ -13893,6 +13922,10 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_RMS_NORM:
+        if (ctx->node_plan.fused_inkling_mix) {
+            ggml_vk_inkling_mix(ctx, compute_ctx, cgraph, node_idx);
+            break;
+        }
         ggml_vk_rms_norm(ctx, compute_ctx, cgraph, node_idx, (float *)node->op_params);
         break;
     case GGML_OP_RMS_NORM_BACK:
@@ -15017,6 +15050,40 @@ static bool ggml_vk_can_fuse_row_norm_clip(const struct ggml_cgraph * cgraph, in
            x->ne[1] <= 65535 && x->ne[2] <= 65535 && x->ne[3] <= 65535;
 }
 
+static bool ggml_vk_can_fuse_inkling_mix(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    const ggml_tensor * rms     = cgraph->nodes[node_idx];
+    const ggml_tensor * concat  = cgraph->nodes[node_idx + 1];
+    const ggml_tensor * mm      = cgraph->nodes[node_idx + 3];
+    const ggml_tensor * smax    = cgraph->nodes[node_idx + 5];
+    const ggml_tensor * prod    = cgraph->nodes[node_idx + 7];
+    const ggml_tensor * cur     = rms->src[0];
+    const ggml_tensor * stack   = concat->src[0];
+    const ggml_tensor * query   = mm->src[1];
+
+    static const bool disabled = getenv("GGML_VK_DISABLE_INKLING_MIX") != nullptr;
+    if (disabled || !ctx->device->pipeline_inkling_mix_f32) {
+        return false;
+    }
+    const int64_t n_embd = cur->ne[0];
+    const int64_t n_tok  = cur->ne[2];
+    const int64_t n_rows = concat->ne[1];
+    auto f32 = [](const ggml_tensor * t) { return t->type == GGML_TYPE_F32; };
+    // the reductions it repeats: whole 256-column mat-vec steps, rms_norm's 8-iteration instance; a subgroup per row
+    return f32(cur) && f32(stack) && f32(query) && f32(rms) && f32(concat) && f32(mm) && f32(smax) && f32(prod) &&
+           n_embd % 256 == 0 && n_embd > 2048 && n_embd <= 4096 && n_rows <= 8 && n_tok <= 65535 &&
+           ggml_get_op_params_i32(concat, 0) == 1 &&
+           cur->ne[1] == 1 && cur->ne[3] == 1 && ggml_is_contiguous(cur) &&
+           stack->ne[0] == n_embd && stack->ne[2] == n_tok && stack->ne[3] == 1 && stack->nb[0] == sizeof(float) &&
+           stack->nb[1] % 16 == 0 && stack->nb[2] % 16 == 0 && ggml_is_contiguous_rows(stack) &&
+           query->ne[0] == n_embd && query->ne[1] == 1 && query->ne[2] == 1 && query->ne[3] == 1 && ggml_is_contiguous(query) &&
+           ggml_is_contiguous(concat) && mm->ne[0] == n_rows*n_tok && mm->ne[1] == 1 &&
+           smax->src[1] == nullptr && smax->src[2] == nullptr && ggml_get_op_params_f32(smax, 1) == 0.0f &&
+           smax->ne[0] == n_rows && ggml_nrows(smax) == n_tok &&
+           prod->ne[0] == n_embd && prod->ne[1] == 1 && prod->ne[2] == n_tok && prod->ne[3] == 1 && ggml_is_contiguous(prod) &&
+           !get_misalign_bytes(ctx, cur) && !get_misalign_bytes(ctx, stack) && !get_misalign_bytes(ctx, query) &&
+           !get_misalign_bytes(ctx, prod);
+}
+
 static bool ggml_vk_can_fuse_control_mix(const struct ggml_cgraph * cgraph, int node_idx) {
     const ggml_tensor * tf  = cgraph->nodes[node_idx];
     const ggml_tensor * mf  = cgraph->nodes[node_idx + 1];
@@ -15822,6 +15889,14 @@ static vk_graph_node_plan ggml_vk_plan_node(ggml_backend_vk_context * ctx, const
             plan.num_additional_fused_ops = hc_post_gate_pattern.size() - 1;
             plan.fused_hc_post_gate = true;
             plan.fusion_name = "HC_POST_GATE";
+            std::fill_n(op_srcs_fused_elementwise, plan.num_additional_fused_ops + 1, false);
+        } else if (ggml_can_fuse_subgraph(cgraph, i, inkling_mix_pattern, { i + 7 }) &&
+                   ggml_check_edges(cgraph, i, inkling_mix_edges) &&
+                   ggml_vk_can_fuse_inkling_mix(ctx, cgraph, i)) {
+            plan.num_additional_fused_ops = inkling_mix_pattern.size() - 1;
+            plan.fused_inkling_mix = true;
+            plan.fusion_name = "INKLING_MIX";
+            // whole rows are reduced before the output is written: no source may overlap it
             std::fill_n(op_srcs_fused_elementwise, plan.num_additional_fused_ops + 1, false);
         } else if (ggml_can_fuse_subgraph(cgraph, i, control_mix_pattern, { i + 5 }) &&
                    ggml_check_edges(cgraph, i, control_mix_edges) &&
@@ -17198,6 +17273,11 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             keep_pattern(control_mix_pattern);
             continue;
         }
+        if (match_pattern(inkling_mix_pattern, first_unused)) {
+            add_pattern_alloc_deps(inkling_mix_pattern, first_unused + (int) inkling_mix_pattern.size() - 1);
+            keep_pattern(inkling_mix_pattern);
+            continue;
+        }
         if (match_mul_mat_id_mul(first_unused)) {
             add_pattern_alloc_deps(mul_mat_id_mul_pattern, first_unused + 1);
             keep_pattern(mul_mat_id_mul_pattern);
@@ -17240,7 +17320,16 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 }
                 return false;
             };
+            auto const &in_inkling_mix_pattern = [&](int n) -> bool {
+                for (int o = 0; o < (int) inkling_mix_pattern.size(); ++o) {
+                    if (n - o >= 0 && match_pattern(inkling_mix_pattern, n - o)) {
+                        return true;
+                    }
+                }
+                return false;
+            };
             if (match_mul_mat_id_mul(j) ||
+                in_inkling_mix_pattern(j) ||
                 match_pattern(topk_moe_early_softmax_norm, j) ||
                 match_pattern(topk_moe_sigmoid_norm_bias, j) ||
                 match_pattern(topk_moe_sigmoid_norm_bias_eps, j) ||

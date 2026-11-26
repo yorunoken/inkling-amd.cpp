@@ -616,6 +616,21 @@ static constexpr std::initializer_list<std::array<int, 3>> row_norm_clip_edges {
     { 6, 1, 5 }, // mul->src[1]      == clamp (mul->src[0] is x)
 };
 
+// Inkling 2's depth mix with one query: rows [stack..., rms_norm(cur)], softmax of their scores, weighted sum
+static constexpr std::initializer_list<ggml_op> inkling_mix_pattern {
+    GGML_OP_RMS_NORM, GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_SOFT_MAX, GGML_OP_RESHAPE, GGML_OP_OUT_PROD };
+
+static constexpr std::initializer_list<std::array<int, 3>> inkling_mix_edges {
+    { 1, 1, 0 }, // concat->src[1]   == rms_norm (concat->src[0] is the stack)
+    { 2, 0, 1 }, // reshape->src[0]  == concat
+    { 3, 0, 2 }, // mul_mat->src[0]  == reshape (mul_mat->src[1] is the query)
+    { 4, 0, 3 }, // reshape->src[0]  == mul_mat
+    { 5, 0, 4 }, // soft_max->src[0] == reshape
+    { 6, 0, 5 }, // reshape->src[0]  == soft_max
+    { 7, 0, 1 }, // out_prod->src[0] == concat
+    { 7, 1, 6 }, // out_prod->src[1] == reshape
+};
+
 // (cur - tanh(f)*cur) + tanh(g)*msg: Inkling 2's loop controller, with the f and g matmuls and msg made beforehand
 static constexpr std::initializer_list<ggml_op> control_mix_pattern {
     GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_SUB, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
@@ -1030,6 +1045,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_dsv4_hc_post_nocomb_f32;
     vk_pipeline pipeline_row_norm_clip_f32;
     vk_pipeline pipeline_control_mix_f32;
+    vk_pipeline pipeline_inkling_mix_f32;
     vk_pipeline pipeline_top_k_mask_f16;
     vk_pipeline pipeline_top_k_mask_f32;
     std::map<vk_solve_tri_pipeline_state, vk_pipeline> pipeline_solve_tri_f32;
@@ -1359,6 +1375,7 @@ struct vk_graph_node_plan {
     bool fused_hc_post_gate {};
     bool fused_row_norm_clip {};
     bool fused_control_mix {};
+    bool fused_inkling_mix {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
 };
 
