@@ -268,6 +268,16 @@ struct vk_op_inkling_mix_push_constants {
     float scale;
 };
 
+struct vk_op_conv_step_push_constants {
+    uint32_t nc;
+    uint32_t n_k;
+    uint32_t nbx1; uint32_t nbxk; uint32_t nbbk;
+    uint32_t nbp0; uint32_t nbp1;
+    uint32_t nbw1;
+    uint32_t has_res;
+    uint32_t x_off; uint32_t b_off; uint32_t p_off; uint32_t w_off; uint32_t s_off; uint32_t r_off; uint32_t d_off;
+};
+
 struct vk_op_row_norm_clip_push_constants {
     uint32_t ne00;
     uint32_t nbx1; uint32_t nbx2; uint32_t nbx3;

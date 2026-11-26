@@ -1046,6 +1046,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_row_norm_clip_f32;
     vk_pipeline pipeline_control_mix_f32;
     vk_pipeline pipeline_inkling_mix_f32;
+    vk_pipeline pipeline_conv_step_f32;
     vk_pipeline pipeline_top_k_mask_f16;
     vk_pipeline pipeline_top_k_mask_f32;
     std::map<vk_solve_tri_pipeline_state, vk_pipeline> pipeline_solve_tri_f32;
@@ -1376,6 +1377,7 @@ struct vk_graph_node_plan {
     bool fused_row_norm_clip {};
     bool fused_control_mix {};
     bool fused_inkling_mix {};
+    bool fused_conv_step {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
 };
 

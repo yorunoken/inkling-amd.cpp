@@ -1,0 +1,67 @@
+#version 450
+
+// Fused single-token short convolution step of Inkling 2, one thread per channel:
+//
+//   x      = sum_k a[c, k]*b[k]   (OUT_PROD, the weighted expert sum)  or  the input column
+//   window = [past[c, 0..2], x]   (CONCAT)
+//   state  = window[1..3]         (VIEW + CPY into the recurrent state)
+//   y      = dot(window, w[c])    (SSM_CONV with 4 taps)
+//   dst    = res[c] + y           (ADD, optional)
+//
+// Each step does the arithmetic of the shader it replaces (out_prod.comp's sequential sum, ssm_conv.comp's vec4 dot),
+// so the result is bit-identical.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter
+{
+    uint nc;      // channels
+    uint n_k;     // OUT_PROD terms, 0: x is a column
+    uint nbx1;    // x channel stride (column) or a's channel stride, in elements
+    uint nbxk;    // a's term stride
+    uint nbbk;    // b's term stride
+    uint nbp0;    // past element stride
+    uint nbp1;    // past channel stride
+    uint nbw1;    // conv weight channel stride
+    uint has_res;
+    uint x_off; uint b_off; uint p_off; uint w_off; uint s_off; uint r_off; uint d_off;   // misalignment, elements
+} p;
+
+layout(binding = 0, std430) readonly buffer X { float data_x[]; };
+layout(binding = 1, std430) readonly buffer B { float data_b[]; };
+layout(binding = 2, std430) readonly buffer P { float data_p[]; };
+layout(binding = 3, std430) readonly buffer W { float data_w[]; };
+layout(binding = 4, std430) writeonly buffer S { float data_s[]; };
+layout(binding = 5, std430) readonly buffer R { float data_r[]; };
+layout(binding = 6, std430) writeonly buffer D { float data_d[]; };
+
+void main() {
+    const uint c = gl_GlobalInvocationID.x;
+    if (c >= p.nc) {
+        return;
+    }
+
+    float x;
+    if (p.n_k != 0) {
+        float sum = 0.0f;
+        for (uint k = 0; k < p.n_k; k++) {
+            sum += data_x[p.x_off + c*p.nbx1 + k*p.nbxk] * data_b[p.b_off + k*p.nbbk];
+        }
+        x = sum;
+    } else {
+        x = data_x[p.x_off + c*p.nbx1];
+    }
+
+    const uint p0 = p.p_off + c*p.nbp1;
+    const vec4 window = vec4(data_p[p0], data_p[p0 + p.nbp0], data_p[p0 + 2*p.nbp0], x);
+    data_s[p.s_off + 3*c]     = window.y;
+    data_s[p.s_off + 3*c + 1] = window.z;
+    data_s[p.s_off + 3*c + 2] = window.w;
+
+    const uint w0 = p.w_off + c*p.nbw1;
+    float y = dot(window, vec4(data_w[w0], data_w[w0 + 1], data_w[w0 + 2], data_w[w0 + 3]));
+    if (p.has_res != 0) {
+        y = data_r[p.r_off + c] + y;
+    }
+    data_d[p.d_off + c] = y;
+}

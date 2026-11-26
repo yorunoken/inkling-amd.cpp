@@ -743,10 +743,13 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     }
 
     // the first layer of each block starts a new residual stream, the earlier one joins the mixed blocks
+    // the residual adds are expanded right after their conv, so the conv, the state store and the add are consecutive
+    // (one fused op on Vulkan)
     if (ip % hparams.attn_res_block_size == 0) {
         blocks.push_back(inpSA);
     } else {
         cur = ggml_add(ctx0, inpSA, cur);
+        ggml_build_forward_expand(gf, cur);
     }
 
     ggml_tensor * ffn_inp = cur;
@@ -780,6 +783,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     cb(cur, "ffn_out", il);
 
     cur = ggml_add(ctx0, ffn_inp, cur);
+    ggml_build_forward_expand(gf, cur);
     cb(cur, "l_out", il);
 
     return cur;
