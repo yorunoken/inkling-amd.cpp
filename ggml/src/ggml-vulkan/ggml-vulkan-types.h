@@ -307,6 +307,7 @@ using matmul_tile_selector_t = std::function<uint32_t(
     const std::vector<vk_matmul_pipeline_pair>& configs)>;
 
 struct vk_device_struct;
+struct ggml_backend_vk_context;
 
 typedef std::shared_ptr<vk_device_struct> vk_device;
 
@@ -1094,6 +1095,7 @@ struct vk_device_struct {
 
     ggml_backend_buffer_type buffer_type;
     ggml_backend_buffer_type buffer_type_system;
+    ggml_backend_vk_context * ec_ctx = nullptr; // backend whose hot expert cache borrows KV buffer pages
     ggml_backend_buffer_type_t extra_bufts[2] = {};
 
     bool disable_fusion;
@@ -1140,6 +1142,7 @@ struct vk_buffer_struct {
     void * ptr;
     size_t size = 0;
     vk::DeviceAddress bda_addr {};
+    bool ec_kv = false; // lends its unused pages to the hot expert cache: host writes must evict them first
 
     vk_device device;
 
@@ -1416,10 +1419,13 @@ struct ggml_backend_vk_context {
     struct {
         size_t page_size = 0;
         uint32_t mem_type_bits = 0;
-        // memory that holds cache pages, bound at offset 0: the dedicated pool (kind 0), prefill staging slots (kind 1)
-        // and compute buffers (kind 2). A graph's own range of kinds 1 and 2 (block) is evicted before it runs.
+        // memory that holds cache pages, bound at offset 0: the dedicated pool (kind 0), prefill staging slots (kind 1),
+        // compute buffers (kind 2) and KV buffers (kind 3). A graph's own range of kinds 1 and 2 (block) is evicted
+        // before it runs; kind 3 blocks the pages in buf_mask: the rows graphs use of each KV tensor, plus host writes.
         std::vector<vk_buffer> bufs;
         std::vector<int> buf_kind;
+        std::vector<std::vector<uint8_t>> buf_mask, buf_pin, buf_dirty;                     // kind 3: blocked / host-written / holds cache data
+        std::map<const ggml_tensor *, std::tuple<uint32_t, size_t, size_t>> kv_range;       // KV tensor -> (buf, begin, end)
         uint64_t bounds_uid = 0;
         std::map<const vk_buffer_struct *, size_t> graph_end;
         std::vector<size_t> buf_block;
@@ -1435,7 +1441,8 @@ struct ggml_backend_vk_context {
         std::vector<uint32_t> pending_n;                                                    // ids per readback slot
         std::unordered_map<const ggml_tensor *, uint32_t> ids_slot;                         // ids tensor -> slot, this graph
         uint64_t tokens = 0;
-        uint64_t stat_hits = 0, stat_picks = 0;
+        uint64_t stat_hits = 0, stat_picks = 0, stat_tokens = 0;
+        int64_t stat_us = 0, stat_wait_us = 0, stat_copy_us = 0, stat_bind_us = 0;          // host time in prepare + update
         bool failed = false;
     } ec;
 
