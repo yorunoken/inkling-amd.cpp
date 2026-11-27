@@ -1,103 +1,80 @@
-# llama.cpp
+# llama.cpp: Inkling 2 on Vulkan
 
-![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
+A [llama.cpp](https://github.com/ggml-org/llama.cpp) fork that makes Inkling-2-Mini fast on consumer AMD GPUs through
+the Vulkan backend. It was tuned on an RX 9060 XT 16 GB (RDNA4, gfx1200) with Mesa RADV, and runs the full 256k
+context on that card by streaming some experts from system RAM.
 
-<div align="center">
+The base is upstream [b12649](https://github.com/ggml-org/llama.cpp/releases/tag/b12649) plus
+[Unsloth's b12649-mix-c7059d6](https://github.com/unslothai/llama.cpp/releases/tag/b12649-mix-c7059d6) build, which
+brings Inkling 2 (`inkling2_loop`) support, banded flash attention for its relative bias, DSpark drafting and more.
+That part is Unsloth's work, imported as one commit. Everything after it is this fork.
 
-<b>LLM inference in C/C++</b>
+## What it adds
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-[![Release](https://img.shields.io/github/v/release/ggml-org/llama.cpp?color=brightgreen)](https://github.com/ggml-org/llama.cpp/releases?q=tag:v1)
-[![Nightly](https://img.shields.io/github/v/release/ggml-org/llama.cpp?label=nightly&filter=b*&color=orange)](https://github.com/ggml-org/llama.cpp/releases?q=b)
-[![Server](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/server.yml?label=Server)](https://github.com/ggml-org/llama.cpp/actions/workflows/server.yml)
-[![Docker](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/docker.yml?label=Docker)](https://github.com/ggml-org/llama.cpp/actions/workflows/docker.yml)
-[![Winget](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/winget.yml?label=Winget)](https://github.com/ggml-org/llama.cpp/actions/workflows/winget.yml)
+- **Vulkan kernels for Inkling 2 prefill:** banded flash attention with the relative bias projected inside the kernel
+  (no dense mask), int8 `MUL_MAT_ID` for IQ3_XXS / IQ2_S / NVFP4 experts, SITU GLU fused into the expert matmul tiles,
+  fused MoE combine, loop-controller projections and tiled short convolutions.
+- **Decode fusions:** depth mix, short-conv steps, the row L2-norm clip chain, the router (top-k with eps) and the
+  attention gates each run as one dispatch; graph fusion decisions are cached between tokens.
+- **Experts in system RAM:** a `Vulkan0_System` buffer type for `-ot`, streamed to the GPU in staging slots during
+  prefill (on the SDMA queue), plus a hot expert cache for decode that borrows idle memory, including KV rows the
+  context has not reached yet.
+- **Smaller things:** a vectorized `dist` sampler for full 201k vocabularies, cheaper DSpark draft steps, a 512-wide
+  argmax, and diagnostics (`GGML_VK_GAP_STATS`, `GGML_VK_EXPERT_CACHE_STATS`, `LLAMA_INKLING_TRACE_UBATCHES`).
 
-[v1.0.0](https://huggingface.co/blog/ggml-org/llama-cpp-v1) / [ggml](https://github.com/ggml-org/ggml) / [ops](https://github.com/ggml-org/llama.cpp/blob/master/docs/ops.md) / [maintainer PRs](https://github.com/ggml-org/llama.cpp/pulls?q=is%3Apr%20is%3Aopen%20draft%3AFalse%20(author%3Asanmai%20OR%20author%3Argerganov%20OR%20author%3AKitaitiMakoto%20OR%20author%3Adanbev%20OR%20author%3Aaldehir%20OR%20author%3Amax-krasnyansky%20OR%20author%3ACISC%20OR%20author%3Aggerganov%20OR%20author%3Aam17an%20OR%20author%3Ajhen0409%20OR%20author%3Abartowski1182%20OR%20author%3Anikwen%20OR%20author%3Ahipudding%20OR%20author%3Aravi9%20OR%20author%3AServeurpersoCom%20OR%20author%3Athelittlefireman%20OR%20author%3Apwilkin%20OR%20author%3Areeselevine%20OR%20author%3Angxson%20OR%20author%3Ajeffbolznv%20OR%20author%3Amarty1885%20OR%20author%3A0cc4m%20OR%20author%3ATitaniumtown%20OR%20author%3Aangt%20OR%20author%3AIMbackK%20OR%20author%3Aarthw%20OR%20author%3AJohannesGaessler%20OR%20author%3AORippler%20OR%20author%3Aruixiang63%20OR%20author%3Axctan%20OR%20author%3AmasterFoad%20OR%20author%3Aallozaur%20OR%20author%3AAndreas-Krebbel%20OR%20author%3Ayomaytk%20OR%20author%3Aaendk%20OR%20author%3Awine99%20OR%20author%3Agaugarg-nv%20OR%20author%3Ataronaeo%20OR%20author%3Aforforever73%20OR%20author%3Achaxu01%20OR%20author%3Alhez%20OR%20author%3AAlekseiNikiforovIBM%20OR%20author%3Anetrunnereve%20OR%20author%3Afairydreaming%20OR%20author%3Aynankani)%20sort%3Aupdated-desc) / [dev stats](https://github.com/ggml-org/llama.cpp-dev) / [lib llama API](https://github.com/ggml-org/llama.cpp/issues/9289) / [llama-server REST API](https://github.com/ggml-org/llama.cpp/issues/9291)
+Outputs are checked bit-identical against the previous build for each change; KL divergence against the CPU
+reference is ~0.005.
 
-</div>
+## Numbers (RX 9060 XT 16 GB, Ryzen 5 9600X)
 
-## Description
+Inkling-2-Mini UD-IQ3_XXS fully on the GPU, `llama-bench -fa 1 -ngl 99`, ub 512, depth 0 (measured in November
+2026, possibly with a mild GPU overclock on both rows):
 
-The main goal of `llama.cpp` is to enable LLM (and MLLM) inference with minimal setup and state-of-the-art performance on a wide range of hardware - locally and in the cloud.
+| | pp2048 | tg128 |
+|---|---:|---:|
+| Unsloth b12649 Vulkan | 548 | 53-55 |
+| this fork | 1460 | 62.5 |
 
-The `llama.cpp` project is built on top of the [ggml](https://github.com/ggml-org/ggml) library.
+GSQ-RCO IQ3_S at 262,144 context, experts of 14 layers in system RAM, stock clocks: decode 66 / 62 / 58 / 51 t/s at
+4k / 16k / 32k / 64k filled, prefill (pp2048) 1708 t/s empty and 1259 t/s at 64k, ~12.2 GiB VRAM.
 
-## Quick start
-
-A few options to get `llama.cpp` installed on your machine:
+## Build
 
 ```bash
-# curl
-curl -LsSf https://llama.app/install.sh | sh
-
-# powershell
-irm https://llama.app/install.ps1 | iex
+cmake -B build -DGGML_VULKAN=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j --target llama-server llama-bench
 ```
 
-- Visit https://llama.app and follow the instructions
-- Run with Docker - see our [Docker documentation](docs/docker.md)
-- Download pre-built binaries from the [releases page](https://github.com/ggml-org/llama.cpp/releases)
-- Build from source by cloning this repository - check out [our build guide](docs/build.md)
+## Run
 
-Once installed:
+The 256k setup, with experts of layers 0-7 and 18-23 in system RAM:
 
-```sh
-# Download and run a model directly from Hugging Face
-llama cli -hf ggml-org/Qwen3.5-0.8B-GGUF
-
-# Launch OpenAI-compatible API server
-llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
+```bash
+export radv_enable_transfer_queue=true GGML_VK_MAX_NODES_PER_SUBMIT=800 GGML_VK_EXPERT_CACHE_MB=0
+export GGML_VK_FA_PROJECT_REL_BIAS=1 GGML_VK_SITU_EPILOGUE=1 GGML_VK_CONTROL_DOWN=1 GGML_VK_CONTROL_PROJECTION=1
+export GGML_VK_INKLING_MIX_TAIL=1 GGML_VK_INKLING_MIX_NORM=1 GGML_VK_ROW_NORM_CLIP_SCALE=1 GGML_VK_INKLING_ATTN_GATE=1
+./build/bin/llama-server -m Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf -ngl 99 -dev Vulkan0 -fa on \
+    -c 262144 -ub 2048 -ctk q8_0 -ctv q8_0 -np 1 --fit off -lm dio \
+    -ot '^blk\.([0-7]|1[89]|2[0-3])\.ffn_.*_exps\.weight$=Vulkan0_System' \
+    --spec-type ngram-mod --spec-ngram-mod-n-match 16 --spec-ngram-mod-n-min 16 --spec-ngram-mod-n-max 56
 ```
 
-<table align="center">
-    <tr>
-        <td align="center" width=50%>
-            <img width="1310" height="888" alt="VLM session with `llama cli`" src="https://github.com/user-attachments/assets/88726b48-1713-48aa-a525-95a02e78afc4" />
-            <i>VLM session with <b>llama cli</b></i>
-        </td>
-        <td align="center">
-            <img width="1392" height="958" alt="Llama Chat, the built-in chat app, against `llama serve` running Qwen 3.6" src="https://github.com/user-attachments/assets/b402f972-2e32-4def-8771-8d849f08cf2e" />
-            <i>Llama Chat, the built-in chat app, against <b>llama serve</b></i>
-        </td>
-    </tr>
-<table>
+If the whole model fits in VRAM, drop `--fit off -lm dio -ot ...` and `GGML_VK_EXPERT_CACHE_MB`. Useful knobs:
 
-## Documentation
+| Variable | Effect |
+|---|---|
+| `GGML_VK_EXPERT_CACHE_MB=N` | Hot expert cache: set (even to 0) to enable; N MiB adds a dedicated VRAM pool on top of borrowed memory |
+| `GGML_VK_EXPERT_CACHE_BORROW_KV=0` | Do not borrow unused KV rows for the cache |
+| `GGML_VK_EXPERT_STAGE_SLOTS` | Prefill staging slots for RAM experts (default 2, 0 = off) |
+| `GGML_VK_EXPERT_CACHE_INTERVAL`, `_INTERVAL_LONG` | Decode steps between cache refreshes (16, then 64 once a reply is long) |
+| `GGML_VK_DISABLE_BANDED=1` | Back to the dense relative-bias path (slower, more VRAM) |
+| `GGML_VK_DISABLE_*` | Turn off individual fusions (`INKLING_MIX`, `CONV_STEP`, `CONV_PREFILL`, `ROW_NORM_CLIP`, `CONTROL_MIX`) for A/B tests |
 
-#### Tools
+`--inkling2-loop-share-cache` shares one KV stream across the loop passes: half the KV memory, slightly different
+outputs.
 
-- [cli](tools/cli/README.md)
-- [completion](tools/completion/README.md)
-- [server](tools/server/README.md)
-- [Text-to-speech (TTS) models](docs/multimodal/tts.md)
-- [GBNF grammars](grammars/README.md)
+## Upstream
 
-#### Development
-
-- [How to build](docs/build.md)
-- [Running on Docker](docs/docker.md)
-- [Build on Android](docs/android.md)
-- [Multi-GPU usage](docs/multi-gpu.md)
-- [Performance troubleshooting](docs/development/token_generation_performance_tips.md)
-- [GGML tips & tricks](https://github.com/ggml-org/llama.cpp/wiki/GGML-Tips-&-Tricks)
-- [XCFramework](docs/xcframework.md)
-- [Completions](docs/completions.md)
-- [Models](docs/models.md)
-- [Release process](docs/release.md)
-
-## Contributing
-
-- Contributors can open PRs
-- Collaborators will be invited based on contributions
-- Maintainers can push to branches in the `llama.cpp` repo and merge PRs into the `master` branch
-- Any help with managing issues, PRs and projects is very appreciated!
-- Read the [CONTRIBUTING.md](CONTRIBUTING.md) for more information
-
-## Acknowledgements
-
-- [yhirose/cpp-httplib](https://github.com/yhirose/cpp-httplib) - Single-header HTTP server, used by `llama-server` - MIT license
-- [nothings/stb](https://github.com/nothings/stb) - Single-header image format decoder, used by multimodal subsystem - Public domain
-- [nlohmann/json](https://github.com/nlohmann/json) - Single-header JSON library, used by various tools/examples - MIT License
-- [mackron/miniaudio](https://github.com/mackron/miniaudio) - Single-header audio format decoder, used by multimodal subsystem - Public domain
-- [sheredom/subprocess.h](https://github.com/sheredom/subprocess.h) - Single-header process launching solution for C and C++ - Public domain
+For everything else (other models, backends, the server API, conversion) see the
+[upstream README](https://github.com/ggml-org/llama.cpp#readme). Licensed under MIT like upstream; see
+[LICENSE](LICENSE) and [licenses/](licenses).
