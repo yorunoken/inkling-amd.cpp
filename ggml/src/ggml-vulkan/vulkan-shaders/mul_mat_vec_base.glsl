@@ -31,6 +31,10 @@ layout (push_constant) uniform parameter
     uint ne11;
     uint expert_i1;
     uint nbi1;
+#ifdef MAT_VEC_SITU_TILE
+    float situ_alpha;
+    float situ_limit;
+#endif
 #else
     uint base_work_group_y;
     uint ne02;
@@ -93,6 +97,38 @@ layout (constant_id = 0) const uint BLOCK_SIZE = 32;
 layout (constant_id = 1) const uint NUM_ROWS = 1;
 layout (constant_id = 2) const uint NUM_COLS = 1;
 
+#ifdef MAT_VEC_SITU_TILE
+#include "situ_func.glsl"
+#define MAT_VEC_COHORTS 2
+shared float situ_rows[2 * NUM_ROWS];
+
+void compute_outputs(const uint first_row, const uint num_rows);
+
+void store_situ_rows(uint first_row, uint rows) {
+    barrier();
+    const uint n = gl_LocalInvocationIndex;
+    if (n < rows) {
+        const float scale = (p.fusion_flags & MAT_VEC_FUSION_FLAGS_SITU_SCALE) != 0 ?
+            data_fuse0[gl_WorkGroupID.y] : 1.0f;
+        data_d[gl_WorkGroupID.y * p.stride_d + first_row + n] =
+            D_TYPE(situ(scale * situ_rows[n], scale * situ_rows[NUM_ROWS + n], p.situ_alpha, p.situ_limit));
+    }
+}
+
+void compute_situ_tile(uint first_row) {
+#ifdef NEEDS_INIT_IQ_SHMEM
+    init_iq_shmem(uvec3(BLOCK_SIZE * MAT_VEC_COHORTS, 1, 1));
+#endif
+    if (first_row < p.stride_d) {
+        const uint rows = min(NUM_ROWS, p.stride_d - first_row);
+        compute_outputs(first_row + gl_LocalInvocationID.y * p.stride_d, rows);
+        store_situ_rows(first_row, rows);
+    }
+}
+#else
+#define MAT_VEC_COHORTS 1
+#endif
+
 #ifdef USE_SUBGROUP_ADD_NO_SHMEM
 void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offset, const in uint32_t first_row, const in uint32_t num_rows, const in uint32_t tid) {
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
@@ -127,7 +163,11 @@ void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t 
                     temp[j][n] += FLOAT_TYPE(data_fuse1[j*p.batch_stride_d + d_offset + first_row + n]);
                 }
 #endif
+#ifdef MAT_VEC_SITU_TILE
+                situ_rows[gl_LocalInvocationID.y * NUM_ROWS + n] = float(temp[j][n]);
+#else
                 data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(temp[j][n]);
+#endif
             }
         }
     }

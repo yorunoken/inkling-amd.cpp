@@ -3,7 +3,7 @@
 
 #include "mul_mat_vec_base.glsl"
 
-layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x_id = 0, local_size_y = MAT_VEC_COHORTS, local_size_z = 1) in;
 
 FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
 
@@ -91,6 +91,9 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 void main() {
     const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
 
+#ifdef MAT_VEC_SITU_TILE
+    compute_situ_tile(first_row);
+#else
     init_iq_shmem(gl_WorkGroupSize);
 
     // do NUM_ROWS at a time, unless there aren't enough remaining rows
@@ -102,4 +105,5 @@ void main() {
         }
         compute_outputs(first_row, p.stride_d - first_row);
     }
+#endif
 }

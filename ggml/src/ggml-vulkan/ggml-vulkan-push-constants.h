@@ -118,6 +118,12 @@ struct vk_mat_vec_id_push_constants {
     uint32_t nbi1;
 };
 
+struct vk_situ_mat_vec_push_constants {
+    vk_mat_vec_id_push_constants matvec;
+    float alpha;
+    float limit;
+};
+
 struct vk_flash_attn_push_constants {
     uint32_t N;
     uint32_t KV;
