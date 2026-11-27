@@ -636,15 +636,6 @@ static constexpr std::initializer_list<std::array<int, 3>> inkling_mix_edges {
 // (cur - tanh(f)*cur) + tanh(g)*msg: Inkling 2's loop controller, with the f and g matmuls and msg made beforehand
 static constexpr std::initializer_list<ggml_op> control_mix_pattern {
     GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_SUB, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
-
-static constexpr std::initializer_list<std::array<int, 3>> control_mix_edges {
-    { 1, 0, 0 }, // mul_f->src[0] == tanh(f) (mul_f->src[1] is cur)
-    { 2, 1, 1 }, // sub->src[1]   == mul_f   (sub->src[0] is cur)
-    { 4, 0, 3 }, // mul_g->src[0] == tanh(g) (mul_g->src[1] is msg)
-    { 5, 0, 2 }, // add->src[0]   == sub
-    { 5, 1, 4 }, // add->src[1]   == mul_g
-};
-
 static constexpr std::initializer_list<ggml_op> control_down_pattern { GGML_OP_CONCAT, GGML_OP_MUL_MAT };
 static constexpr std::initializer_list<ggml_op> control_projection_pattern {
     GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_SUB, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
@@ -1268,9 +1259,25 @@ struct vk_buffer_copy_region {
     size_t size;
 };
 
+struct vk_record_event {
+    const char * kind;
+    uint64_t digest;
+};
+
+struct vk_replay_batch {
+    vk_command_buffer * buffer {};
+    std::vector<uint8_t> commands;
+};
+
 struct vk_context_struct {
     vk_submission * s;
     std::vector<vk_sequence> seqs;
+
+    std::vector<vk_record_event> * record_compare {};
+    ggml_backend_vk_context * replay_owner {};
+    bool replay_tracked {true};
+    bool replay_descriptors_current {true};
+    std::vector<uint8_t> replay_commands;
 
     int exit_tensor_idx;
 
@@ -1288,26 +1295,10 @@ typedef std::shared_ptr<vk_context_struct> vk_context;
 typedef std::weak_ptr<vk_context_struct> vk_context_ref;
 
 struct ggml_vk_garbage_collector {
-struct vk_record_event {
-    const char * kind;
-    uint64_t digest;
-};
-
-struct vk_replay_batch {
-    vk_command_buffer * buffer {};
-    std::vector<uint8_t> commands;
-};
-
     std::vector<vk_semaphore> tl_semaphores;
     std::vector<vk_semaphore> semaphores;
     std::vector<vk::Event> events;
     std::vector<vk_context> contexts;
-    std::vector<vk_record_event> * record_compare {};
-    ggml_backend_vk_context * replay_owner {};
-    bool replay_tracked {true};
-    bool replay_descriptors_current {true};
-    std::vector<uint8_t> replay_commands;
-
 };
 
 #define VK_LOG_MEMORY(msg) if (vk_memory_logger_enabled) { std::cerr << "ggml_vulkan memory: " << msg << std::endl; }
@@ -1520,6 +1511,20 @@ struct ggml_backend_vk_context {
 
     // The scheduler assigns a new UID when a split is allocated again.
     uint64_t graph_plan_uid {};
+    std::vector<vk_record_event> record_current;
+    std::vector<vk_record_event> record_previous;
+    uint64_t record_previous_uid {};
+    unsigned record_matches {};
+    unsigned record_changes {};
+    bool record_active {};
+    vk_command_pool replay_pools[2] {};
+    unsigned replay_pool_idx {};
+    bool replay_active {};
+    bool replay_same_graph {};
+    unsigned replay_used {};
+    unsigned replay_recorded {};
+    std::vector<vk_replay_batch> replay_current;
+    std::vector<vk_replay_batch> replay_previous;
     std::vector<vk_graph_node_plan> graph_plan;
     vk_graph_node_plan node_plan;
 
@@ -1542,20 +1547,6 @@ struct ggml_backend_vk_buffer_context {
     vk_buffer mirror;
 
     ggml_backend_vk_buffer_context(vk_device_ref device, vk_buffer&& dev_buffer, std::string& name) :
-    std::vector<vk_record_event> record_current;
-    std::vector<vk_record_event> record_previous;
-    uint64_t record_previous_uid {};
-    unsigned record_matches {};
-    unsigned record_changes {};
-    bool record_active {};
-    vk_command_pool replay_pools[2] {};
-    unsigned replay_pool_idx {};
-    bool replay_active {};
-    bool replay_same_graph {};
-    unsigned replay_used {};
-    unsigned replay_recorded {};
-    std::vector<vk_replay_batch> replay_current;
-    std::vector<vk_replay_batch> replay_previous;
         device(device),
         dev_buffer(dev_buffer),
         name(name) {

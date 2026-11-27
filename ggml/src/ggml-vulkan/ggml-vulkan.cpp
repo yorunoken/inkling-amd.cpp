@@ -6660,6 +6660,10 @@ vk_context ggml_vk_get_compute_ctx(ggml_backend_vk_context * ctx) {
         ggml_vk_ctx_begin(ctx->device, result);
     }
 
+    if (ctx->record_active && !result->record_compare) {
+        result->record_compare = &ctx->record_current;
+        ggml_vk_record(result, "command buffer");
+    }
     if (ctx->device->async_use_transfer_queue && ctx->transfer_semaphore_last_submitted < ctx->transfer_semaphore.value) {
         result->s->wait_semaphores.push_back(ctx->transfer_semaphore);
         ctx->transfer_semaphore_last_submitted = ctx->transfer_semaphore.value;
@@ -6701,10 +6705,6 @@ bool ggml_vk_submit_transfer_ctx(ggml_backend_vk_context * ctx) {
     ctx->transfer_ctx.reset();
     return true;
 }
-    if (ctx->record_active && !result->record_compare) {
-        result->record_compare = &ctx->record_current;
-        ggml_vk_record(result, "command buffer");
-    }
 
 size_t ggml_vk_align_size(size_t width, size_t align) {
     VK_LOG_DEBUG("ggml_vk_align_size(" << width << ", " << align << ")");
@@ -9051,7 +9051,6 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
 
     const uint64_t ne10 = src1->ne[0];
     const uint64_t ne11 = src1->ne[1];
-                ggml_vk_record(subctx, "fill", static_cast<VkBuffer>(d_Y->buffer), y_sz);
     const uint64_t ne12 = src1->ne[2];
     // const uint64_t ne13 = src1->ne[3];
 
@@ -9668,7 +9667,11 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     vk_fa_pipeline_state fa_pipeline_state = get_fa_pipeline_state(ctx->device, tuning_params, HSK, HSV, aligned, f32acc,
                                                                    mask != nullptr, use_mask_opt, logit_softcap != 0, use_sparse, gqa_head_mask,
                                                                    k_type_eff, v_type_eff, rel_extent, rel_pos != nullptr);
-
+    if (rel_table) {
+        GGML_ASSERT(tuning_params.path == FA_COOPMAT1 && !tuning_params.flip && !rel_pos && !use_sparse &&
+                    !kv_rot && tuning_params.block_rows == 16 && tuning_params.block_cols == 64);
+        fa_pipeline_state.flags |= 4096u;
+    }
     vk_pipeline pipeline = nullptr;
 
     auto tensor_aligned_with = [&](const ggml_tensor * t, uint32_t in) {
@@ -9819,11 +9822,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                 ctx->prealloc_size_x = size_decode_temp;
                 ggml_vk_preallocate_buffers(ctx, subctx);
             }
-    if (rel_table) {
-        GGML_ASSERT(tuning_params.path == FA_COOPMAT1 && !tuning_params.flip && !rel_pos && !use_sparse &&
-                    !kv_rot && tuning_params.block_rows == 16 && tuning_params.block_cols == 64);
-        fa_pipeline_state.flags |= 4096u;
-    }
+
             if (ctx->prealloc_x_need_sync) {
                 ggml_vk_sync_buffers(ctx, subctx);
             }
@@ -9908,6 +9907,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     vk_subbuffer sparse_buf = use_sparse ? ggml_vk_subbuffer(ctx, ctx->prealloc_y, 0) : q_buf;
     if (rel_pos) {
         sparse_buf = ggml_vk_tensor_subbuffer(ctx, rel_pos);
+    } else if (rel_table) {
+        sparse_buf = ggml_vk_tensor_subbuffer(ctx, rel_table);
     }
     vk_subbuffer rel_buf = rel ? ggml_vk_tensor_subbuffer(ctx, rel) : q_buf;
     if (use_mask_opt || use_sparse) {
@@ -10057,8 +10058,6 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             pc_xe_fa.nbq2 = uint32_t(neq0 * neq1);
             pc_xe_fa.nbq3 = uint32_t(neq0 * neq1 * neq2);
 
-    } else if (rel_table) {
-        sparse_buf = ggml_vk_tensor_subbuffer(ctx, rel_table);
             ggml_pipeline_request_descriptor_sets(ctx, to_fp16_vk_0, 1);
             ggml_vk_cpy_to_contiguous(ctx, subctx, to_fp16_vk_0, q, q_buf, q_temp_buf);
 
@@ -14639,6 +14638,11 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
     ctx->descriptor_sets.clear();
     ctx->descriptor_set_bindings.clear();
 
+    for (auto & pool : ctx->replay_pools) {
+        if (pool.pool) {
+            pool.destroy(ctx->device->device);
+        }
+    }
     ctx->compute_cmd_pool.destroy(ctx->device->device);
     if (ctx->device->async_use_transfer_queue) {
         ctx->device->device.destroySemaphore(ctx->transfer_semaphore.s);
@@ -14748,11 +14752,6 @@ void ggml_backend_vk_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_
     ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *)buffer->context;
 
     if (size == 0) {
-    for (auto & pool : ctx->replay_pools) {
-        if (pool.pool) {
-            pool.destroy(ctx->device->device);
-        }
-    }
         return;
     }
 
@@ -15043,6 +15042,7 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
             }
         }
 
+        cpy_ctx->replay_tracked = false;
         cpy_ctx->s->buffer->buf.copyBuffer(ctx->sync_staging->buffer, buf->buffer, slices);
 
         if (size == stride_data) {
@@ -15099,6 +15099,7 @@ static void ggml_backend_vk_get_tensor_2d_async(ggml_backend_t backend, const gg
             }
         }
 
+        compute_ctx->replay_tracked = false;
         compute_ctx->s->buffer->buf.copyBuffer(buf->buffer, ctx->sync_staging->buffer, slices);
 
         if (size == stride_data) {
@@ -15152,7 +15153,6 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
 
     if (ggml_backend_buffer_is_host(src->buffer)) {
         vk_buffer pinned_buf = nullptr;
-        cpy_ctx->replay_tracked = false;
         size_t pinned_offset = 0;
         ggml_vk_host_get(ctx->device, src->data, pinned_buf, pinned_offset);
         if (pinned_buf == nullptr) {
@@ -15209,7 +15209,6 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
 
         ggml_vk_ctx_end(compute_ctx);
 
-        compute_ctx->replay_tracked = false;
         for (auto& cpy : compute_ctx->in_memcpys) {
             memcpy(cpy.dst, cpy.src, cpy.n);
         }
@@ -15500,19 +15499,6 @@ static bool ggml_vk_can_fuse_control_mix(const struct ggml_cgraph * cgraph, int 
     return !disabled && ggml_get_unary_op(tf) == GGML_UNARY_OP_TANH && ggml_get_unary_op(tg) == GGML_UNARY_OP_TANH &&
            sb->src[0] == cur && ok(tf->src[0]) && ok(tg->src[0]) && ok(cur) && ok(msg) && ok(add) &&
            add->ne[2] == 1 && add->ne[3] == 1 && add->ne[1] <= 65535;
-}
-
-static bool ggml_vk_can_fuse_hc_post_gate(const struct ggml_cgraph * cgraph, int node_idx) {
-    const ggml_tensor * scale_in  = cgraph->nodes[node_idx];
-    const ggml_tensor * sigmoid   = cgraph->nodes[node_idx + 1];
-    const ggml_tensor * scale_out = cgraph->nodes[node_idx + 2];
-
-    // the shader folds scale -> sigmoid -> scale; a bias on either scale is not handled
-    return ggml_get_unary_op(sigmoid) == GGML_UNARY_OP_SIGMOID &&
-           ggml_get_op_params_f32(scale_in, 1) == 0.0f &&
-           ggml_get_op_params_f32(scale_out, 1) == 0.0f &&
-           scale_in->src[0]->type == GGML_TYPE_F32 &&
-           ggml_are_same_shape(scale_in->src[0], scale_out);
 }
 
 static bool ggml_vk_match_situ_epilogue(const ggml_cgraph * graph, int i) {
@@ -17289,6 +17275,12 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     }
 
     const bool cache_plan = cgraph->uid != 0;
+    static const bool record_compare = getenv("GGML_VK_GRAPH_RECORD_COMPARE") != nullptr ||
+        getenv("GGML_VK_GRAPH_REPLAY_COMPARE") != nullptr;
+    ctx->record_active = record_compare && cache_plan && !vk_perf_logger_enabled;
+    if (ctx->record_active) {
+        ctx->record_current.clear();
+    }
     const bool reuse_plan = cache_plan && ctx->graph_plan_uid == cgraph->uid;
     const auto cache_start = std::chrono::steady_clock::now();
     if (!reuse_plan) {
@@ -17336,6 +17328,24 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     bool first_node_in_batch = true; // true if next node will be first node in a batch
     int submit_node_idx = 0; // index to first node in a batch
 
+    static const bool replay = getenv("GGML_VK_GRAPH_REPLAY_COMPARE") != nullptr;
+#if !defined(GGML_VULKAN_CHECK_RESULTS)
+    ctx->replay_active = replay && cache_plan && !vk_perf_logger_enabled && !vk_instance.debug_utils_support &&
+        !ctx->stage_blocks_cache && !ctx->submit_pending && ctx->compute_ctx.expired() && !ctx->device->serialize_submissions;
+#endif
+    if (ctx->replay_active) {
+        ctx->replay_same_graph = reuse_plan && ctx->record_previous_uid == cgraph->uid;
+        ctx->replay_pool_idx ^= 1;
+        auto & pool = ctx->replay_pools[ctx->replay_pool_idx];
+        if (pool.pool) {
+            ggml_vk_command_pool_cleanup(ctx->device, pool);
+        } else {
+            pool.init(ctx->device, ctx->device->compute_queue.get());
+        }
+        ctx->replay_current.clear();
+    } else {
+        ctx->replay_previous.clear();
+    }
     ggml_vk_submit_transfer_ctx(ctx);
 
     vk_context compute_ctx;
@@ -17602,12 +17612,6 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 use_ctx->seqs.back().back().signal_semaphores.push_back({ ctx->stage_use_sem.s, ++ctx->stage_use_sem.value });
                 use_ctx->exit_tensor_idx = -1;
                 ctx->compute_ctx.reset();
-    static const bool record_compare = getenv("GGML_VK_GRAPH_RECORD_COMPARE") != nullptr ||
-        getenv("GGML_VK_GRAPH_REPLAY_COMPARE") != nullptr;
-    ctx->record_active = record_compare && cache_plan && !vk_perf_logger_enabled;
-    if (ctx->record_active) {
-        ctx->record_current.clear();
-    }
                 ggml_vk_compute_forward(ctx, cgraph, cgraph->nodes[submit_node_idx], submit_node_idx, false);
                 submit_after(submit_node_idx, fused_end);
                 ctx->stage_slot_used[s] = ctx->stage_use_sem.value;
@@ -17655,24 +17659,6 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             int prev_node_idx = 0;
             for (int i = 1; i < ctx->query_idx; i++) {
                 auto cur_node_idx = ctx->query_node_idx[i];
-    static const bool replay = getenv("GGML_VK_GRAPH_REPLAY_COMPARE") != nullptr;
-#if !defined(GGML_VULKAN_CHECK_RESULTS)
-    ctx->replay_active = replay && cache_plan && !vk_perf_logger_enabled && !vk_instance.debug_utils_support &&
-        !ctx->stage_blocks_cache && !ctx->submit_pending && ctx->compute_ctx.expired() && !ctx->device->serialize_submissions;
-#endif
-    if (ctx->replay_active) {
-        ctx->replay_same_graph = reuse_plan && ctx->record_previous_uid == cgraph->uid;
-        ctx->replay_pool_idx ^= 1;
-        auto & pool = ctx->replay_pools[ctx->replay_pool_idx];
-        if (pool.pool) {
-            ggml_vk_command_pool_cleanup(ctx->device, pool);
-        } else {
-            pool.init(ctx->device, ctx->device->compute_queue.get());
-        }
-        ctx->replay_current.clear();
-    } else {
-        ctx->replay_previous.clear();
-    }
                 std::vector<ggml_tensor *> nodes;
                 std::vector<const char *> names;
                 for (int node_idx = prev_node_idx; node_idx < cur_node_idx; ++node_idx) {
@@ -17694,6 +17680,48 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ggml_vk_synchronize(ctx);
     }
 
+    if (ctx->record_active) {
+        if (ctx->record_previous_uid == cgraph->uid) {
+            const auto & want = ctx->record_previous;
+            const auto & got = ctx->record_current;
+            size_t i = 0;
+            while (i < std::min(want.size(), got.size()) &&
+                   want[i].digest == got[i].digest && strcmp(want[i].kind, got[i].kind) == 0) {
+                ++i;
+            }
+            const bool same = i == want.size() && i == got.size();
+            if (same) {
+                ++ctx->record_matches;
+            } else {
+                ++ctx->record_changes;
+            }
+            const unsigned count = ctx->record_changes + ctx->record_matches;
+            if (count <= 8 || count % 64 == 0) {
+                GGML_LOG_INFO("ggml_vulkan: record compare: %u same, %u changed, %zu events, first difference %zu (%s -> %s)\n",
+                    ctx->record_matches, ctx->record_changes, got.size(), i,
+                    i < want.size() ? want[i].kind : "end", i < got.size() ? got[i].kind : "end");
+            }
+        }
+        if (auto pending = ctx->compute_ctx.lock()) {
+            pending->record_compare = nullptr;
+        }
+        ctx->record_current.swap(ctx->record_previous);
+        ctx->record_previous_uid = cgraph->uid;
+        ctx->record_active = false;
+    }
+    if (ctx->replay_active) {
+        if (auto pending = ctx->compute_ctx.lock()) {
+            // A later caller can append readback commands to this buffer.
+            pending->replay_owner = nullptr;
+            ctx->replay_current.clear();
+        }
+        ctx->replay_current.swap(ctx->replay_previous);
+        ctx->replay_active = false;
+        if (ctx->replay_recorded && (ctx->replay_recorded < 16 || ctx->record_matches % 256 == 0)) {
+            GGML_LOG_INFO("ggml_vulkan: replay compare: %u matched submissions used, %u recorded\n",
+                ctx->replay_used, ctx->replay_recorded);
+        }
+    }
     ctx->graph_plan_uid = cgraph->uid;
     return GGML_STATUS_SUCCESS;
 
@@ -18013,48 +18041,6 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                     is_src_of(graph->nodes[j], graph->nodes[c]) &&
                     !(c == current_set.back() && graph->nodes[c]->op == GGML_OP_RMS_NORM && graph->nodes[j]->op == GGML_OP_MUL && empty_or_scheduled_between(c+1, j)) &&
                     !(c == current_set.back() && graph->nodes[c]->op == GGML_OP_UNARY && graph->nodes[j]->op == GGML_OP_MUL && empty_or_scheduled_between(c+1, j)) &&
-    if (ctx->record_active) {
-        if (ctx->record_previous_uid == cgraph->uid) {
-            const auto & want = ctx->record_previous;
-            const auto & got = ctx->record_current;
-            size_t i = 0;
-            while (i < std::min(want.size(), got.size()) &&
-                   want[i].digest == got[i].digest && strcmp(want[i].kind, got[i].kind) == 0) {
-                ++i;
-            }
-            const bool same = i == want.size() && i == got.size();
-            if (same) {
-                ++ctx->record_matches;
-            } else {
-                ++ctx->record_changes;
-            }
-            const unsigned count = ctx->record_changes + ctx->record_matches;
-            if (count <= 8 || count % 64 == 0) {
-                GGML_LOG_INFO("ggml_vulkan: record compare: %u same, %u changed, %zu events, first difference %zu (%s -> %s)\n",
-                    ctx->record_matches, ctx->record_changes, got.size(), i,
-                    i < want.size() ? want[i].kind : "end", i < got.size() ? got[i].kind : "end");
-            }
-        }
-        if (auto pending = ctx->compute_ctx.lock()) {
-            pending->record_compare = nullptr;
-        }
-        ctx->record_current.swap(ctx->record_previous);
-        ctx->record_previous_uid = cgraph->uid;
-        ctx->record_active = false;
-    }
-    if (ctx->replay_active) {
-        if (auto pending = ctx->compute_ctx.lock()) {
-            // A later caller can append readback commands to this buffer.
-            pending->replay_owner = nullptr;
-            ctx->replay_current.clear();
-        }
-        ctx->replay_current.swap(ctx->replay_previous);
-        ctx->replay_active = false;
-        if (ctx->replay_recorded && (ctx->replay_recorded < 16 || ctx->record_matches % 256 == 0)) {
-            GGML_LOG_INFO("ggml_vulkan: replay compare: %u matched submissions used, %u recorded\n",
-                ctx->replay_used, ctx->replay_recorded);
-        }
-    }
                     !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_MUL_MAT && graph->nodes[j]->op == GGML_OP_ADD) &&
                     !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_MUL_MAT_ID && graph->nodes[j]->op == GGML_OP_ADD_ID) &&
                     !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_MUL_MAT_ID && graph->nodes[j]->op == GGML_OP_MUL) &&
@@ -18676,6 +18662,15 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     if (disabled) {
                         return false;
                     }
+                    const auto * table = op->src[8];
+                    if (table && (device->architecture != AMD_RDNA4 || device->uma || !device->coopmat1_fa_support ||
+                        table->type != GGML_TYPE_F32 || !ggml_is_contiguous(table) || table->ne[0] != 16 ||
+                        table->ne[1] != 1024 || rel->ne[0] != 16 || op->src[0]->ne[1] < 64 ||
+                        op->src[0]->ne[3] != 1 || op->src[7] ||
+                        op->src[0]->ne[0] > 128 || op->src[2]->ne[0] > 128 ||
+                        op->src[1]->type != GGML_TYPE_Q8_0 || op->src[2]->type != GGML_TYPE_Q8_0)) {
+                        return false;
+                    }
                     const ggml_tensor * sinks = op->src[4];
                     if (coopmat2 || rel->type != GGML_TYPE_F32 || !ggml_is_contiguous(rel) || rel->ne[3] != op->src[0]->ne[3] ||
                         (sinks && ggml_nelements(sinks) != sinks->ne[0] && (!ggml_is_contiguous(sinks) || op->src[0]->ne[3] != 1))) {
@@ -19136,15 +19131,6 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 const uint32_t S_v = op->src[2]->ne[0];
                 if (S_v != 16 && S_v != 32 && S_v != 64 && S_v != 128) {
                     return false;
-                    const auto * table = op->src[8];
-                    if (table && (device->architecture != AMD_RDNA4 || device->uma || !device->coopmat1_fa_support ||
-                        table->type != GGML_TYPE_F32 || !ggml_is_contiguous(table) || table->ne[0] != 16 ||
-                        table->ne[1] != 1024 || rel->ne[0] != 16 || op->src[0]->ne[1] < 64 ||
-                        op->src[0]->ne[3] != 1 || op->src[7] ||
-                        op->src[0]->ne[0] > 128 || op->src[2]->ne[0] > 128 ||
-                        op->src[1]->type != GGML_TYPE_Q8_0 || op->src[2]->type != GGML_TYPE_Q8_0)) {
-                        return false;
-                    }
                 }
                 for (int i = 0; i < 6; i++) {
                     if (op->src[i] == nullptr || op->src[i]->type != GGML_TYPE_F32) {
