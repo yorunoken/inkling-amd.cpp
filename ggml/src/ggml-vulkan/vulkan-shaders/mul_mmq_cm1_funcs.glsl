@@ -7,10 +7,9 @@
 #if defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ2_S)
 // grid bytes with the signs set in the low 4 bits of sign applied, as int8
 uint32_t iq_signed4(const uint32_t grid, const uint sign) {
-    // 0xFF per negative byte: value -> ~value + 1
-    const uint32_t m = (((sign >> 0) & 1u) * 0x000000FFu) | (((sign >> 1) & 1u) * 0x0000FF00u) |
-                       (((sign >> 2) & 1u) * 0x00FF0000u) | (((sign >> 3) & 1u) * 0xFF000000u);
-    return pack32(i8vec4(unpack8(int32_t((grid ^ m))) + i8vec4(unpack8(int32_t(m & 0x01010101u)))));
+    // Spread the sign nibble into the low bit of each byte. Grid values are nonzero, so negation cannot carry.
+    const uint32_t bits = ((sign & 0xFu) * 0x00204081u) & 0x01010101u;
+    return (grid ^ (bits * 0xFFu)) + bits;
 }
 
 #endif
