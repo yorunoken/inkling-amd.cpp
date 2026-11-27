@@ -5554,7 +5554,7 @@ static struct ggml_tensor * ggml_flash_attn_ext_impl(
     return result;
 }
 
-struct ggml_tensor * ggml_flash_attn_ext_banded(
+static struct ggml_tensor * ggml_flash_attn_ext_banded_impl(
         struct ggml_context * ctx,
         struct ggml_tensor  * q,
         struct ggml_tensor  * k,
@@ -5562,7 +5562,8 @@ struct ggml_tensor * ggml_flash_attn_ext_banded(
         struct ggml_tensor  * mask,
         struct ggml_tensor  * rel_logits,
         float                 scale,
-        int64_t               rel_extent) {
+        int64_t               rel_extent,
+        struct ggml_tensor  * rel_table) {
     GGML_ASSERT(ggml_can_mul_mat(k, q));
     GGML_ASSERT(q->type == GGML_TYPE_F32);
     GGML_ASSERT(q->ne[3] == k->ne[3]);
@@ -5575,7 +5576,12 @@ struct ggml_tensor * ggml_flash_attn_ext_banded(
                 rel_logits->type == GGML_TYPE_F16 ||
                 rel_logits->type == GGML_TYPE_BF16);
     GGML_ASSERT(rel_extent > 0);
-    GGML_ASSERT(rel_logits->ne[0] == rel_extent);
+    if (rel_table) {
+        GGML_ASSERT(rel_logits->ne[0] == rel_table->ne[0]);
+        GGML_ASSERT(rel_table->ne[1] == rel_extent && ggml_nrows(rel_table) == rel_extent);
+    } else {
+        GGML_ASSERT(rel_logits->ne[0] == rel_extent);
+    }
     GGML_ASSERT(rel_logits->ne[1] == q->ne[2]);
     GGML_ASSERT(rel_logits->ne[2] == q->ne[1]);
     GGML_ASSERT(rel_logits->ne[3] == 1 || rel_logits->ne[3] == q->ne[3]);
@@ -5599,8 +5605,33 @@ struct ggml_tensor * ggml_flash_attn_ext_banded(
     result->src[2] = v;
     result->src[3] = mask;
     result->src[6] = rel_logits;
+    result->src[8] = rel_table;
 
     return result;
+}
+
+struct ggml_tensor * ggml_flash_attn_ext_banded(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * mask,
+        struct ggml_tensor  * rel_logits,
+        float                 scale,
+        int64_t               rel_extent) {
+    return ggml_flash_attn_ext_banded_impl(ctx, q, k, v, mask, rel_logits, scale, rel_extent, NULL);
+}
+
+struct ggml_tensor * ggml_flash_attn_ext_banded_projected(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * mask,
+        struct ggml_tensor  * rel_queries,
+        struct ggml_tensor  * rel_table,
+        float                 scale) {
+    return ggml_flash_attn_ext_banded_impl(ctx, q, k, v, mask, rel_queries, scale, rel_table->ne[1], rel_table);
 }
 
 struct ggml_tensor * ggml_flash_attn_ext(

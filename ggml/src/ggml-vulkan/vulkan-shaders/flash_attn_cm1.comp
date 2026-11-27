@@ -40,6 +40,39 @@ layout (binding = 2) readonly buffer V {FLOAT_TYPE data_v[];};
 layout (binding = 2) readonly buffer VV4 {FLOAT_TYPEV4 data_vv4[];};
 layout (binding = 3) readonly buffer M {float16_t data_m[];};
 
+const bool PROJECT_REL = (Flags & 4096u) != 0;
+layout (binding = 7) readonly buffer RT {vec4 data_rel_table[];};
+layout (binding = 8) readonly buffer RQ {vec4 data_rel_queries[];};
+const uint rel_rows = 80; // 64 K/V columns + 16 query rows, padded to a coopmat tile.
+shared f16vec4 rel_a[PROJECT_REL ? rel_rows * 4 : 1];
+shared f16vec4 rel_b[PROJECT_REL ? 16 * 4 : 1];
+shared vec4 rel_out[PROJECT_REL ? rel_rows * 4 : 1];
+
+void project_rel_tile(uint first_dist, uint row0) {
+    for (uint ix = gl_LocalInvocationIndex; ix < rel_rows * 4; ix += gl_WorkGroupSize.x) {
+        const uint dist = first_dist + ix / 4;
+        rel_a[ix] = dist < RelExtent ? f16vec4(data_rel_table[dist * 4 + ix % 4]) : f16vec4(0.0);
+    }
+    if (gl_LocalInvocationIndex < 16 * 4) {
+        const uint ix = gl_LocalInvocationIndex;
+        const uint row = row0 + ix / 4;
+        rel_b[ix] = row < N ? f16vec4(data_rel_queries[(iq2 + p.neq2 * row) * 4 + ix % 4]) : f16vec4(0.0);
+    }
+    barrier();
+
+    for (uint tile = gl_SubgroupID; tile < rel_rows / 16; tile += row_split) {
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> accum =
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0f);
+        coopMatLoad(a, rel_a, tile * 16 * 4, 4, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(b, rel_b, 0, 4, gl_CooperativeMatrixLayoutColumnMajor);
+        accum = coopMatMulAdd(a, b, accum);
+        coopMatStore(accum, rel_out, tile * 16 * 4, 4, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    barrier();
+}
+
 shared float tmpsh[row_split];
 
 const uint32_t qstride = HSK_pad / 4 + 2;
@@ -455,6 +488,11 @@ void main() {
 
         const bool indexed_rel = (Flags & 512u) != 0;
         if (indexed_rel || (BANDED && (fa_rel_tile(i * Br, Br, j * Bc, Bc) || fa_causal_tile(i * Br, Br, j * Bc, Bc)))) {
+            int first_dist = 0;
+            if (PROJECT_REL) {
+                first_dist = max(0, int(i * Br) + int(KV) - int(N) - int(j * Bc + Bc - 1));
+                project_rel_tile(uint(first_dist), i * Br);
+            }
             [[unroll]] for (uint32_t idx = 0; idx < Bc * Br / 4; idx += gl_WorkGroupSize.x) {
                 uint32_t c = (idx + tid) / (Br / 4);
                 uint32_t r = (idx + tid) % (Br / 4);
@@ -476,6 +514,19 @@ void main() {
                                     sfsh[c * sfshstride + r] += bias;
                                 }
                             }
+                        } else if (PROJECT_REL) {
+                            ACC_TYPEV4 bias = ACC_TYPEV4(0.0);
+                            [[unroll]] for (uint h = 0; h < 4; ++h) {
+                                const int dist = int(row + h) + int(KV) - int(N) - int(col);
+                                if (col < KV && row + h < N) {
+                                    if (dist < 0 && fa_rel_causal()) {
+                                        bias[h] = ACC_TYPE(uintBitsToFloat(0xFF800000u));
+                                    } else if (dist >= 0 && dist < int(RelExtent)) {
+                                        bias[h] = ACC_TYPE(rel_out[(dist - first_dist) * 4 + r][h]);
+                                    }
+                                }
+                            }
+                            sfsh[c * sfshstride + r] += bias;
                         } else {
                             sfsh[c * sfshstride + r] += ACC_TYPEV4(fa_rel(row, col), fa_rel(row + 1, col), fa_rel(row + 2, col), fa_rel(row + 3, col));
                         }

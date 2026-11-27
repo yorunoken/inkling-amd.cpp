@@ -9344,7 +9344,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     // The indexed single-query variant also supports GQA packing.
     const ggml_tensor * rel = dst->op == GGML_OP_FLASH_ATTN_EXT_BANDED ? dst->src[6] : nullptr;
     const ggml_tensor * rel_pos = rel ? dst->src[7] : nullptr;
-    const uint32_t rel_extent = rel ? (uint32_t) rel->ne[0] : 0;
+    const ggml_tensor * rel_table = rel ? dst->src[8] : nullptr;
+    const uint32_t rel_extent = rel_table ? (uint32_t) rel_table->ne[1] : rel ? (uint32_t) rel->ne[0] : 0;
     // ring buffer K/V: row kv_rot holds the oldest position
     const uint32_t kv_rot = rel ? (uint32_t) ggml_get_op_params_i32(dst, 5) : 0;
     // no mask: causal from positions
@@ -9696,7 +9697,11 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                 ctx->prealloc_size_x = size_decode_temp;
                 ggml_vk_preallocate_buffers(ctx, subctx);
             }
-
+    if (rel_table) {
+        GGML_ASSERT(tuning_params.path == FA_COOPMAT1 && !tuning_params.flip && !rel_pos && !use_sparse &&
+                    !kv_rot && tuning_params.block_rows == 16 && tuning_params.block_cols == 64);
+        fa_pipeline_state.flags |= 4096u;
+    }
             if (ctx->prealloc_x_need_sync) {
                 ggml_vk_sync_buffers(ctx, subctx);
             }
@@ -9930,6 +9935,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             pc_xe_fa.nbq2 = uint32_t(neq0 * neq1);
             pc_xe_fa.nbq3 = uint32_t(neq0 * neq1 * neq2);
 
+    } else if (rel_table) {
+        sparse_buf = ggml_vk_tensor_subbuffer(ctx, rel_table);
             ggml_pipeline_request_descriptor_sets(ctx, to_fp16_vk_0, 1);
             ggml_vk_cpy_to_contiguous(ctx, subctx, to_fp16_vk_0, q, q_buf, q_temp_buf);
 
@@ -18789,6 +18796,15 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 const uint32_t S_v = op->src[2]->ne[0];
                 if (S_v != 16 && S_v != 32 && S_v != 64 && S_v != 128) {
                     return false;
+                    const auto * table = op->src[8];
+                    if (table && (device->architecture != AMD_RDNA4 || device->uma || !device->coopmat1_fa_support ||
+                        table->type != GGML_TYPE_F32 || !ggml_is_contiguous(table) || table->ne[0] != 16 ||
+                        table->ne[1] != 1024 || rel->ne[0] != 16 || op->src[0]->ne[1] < 64 ||
+                        op->src[0]->ne[3] != 1 || op->src[7] ||
+                        op->src[0]->ne[0] > 128 || op->src[2]->ne[0] > 128 ||
+                        op->src[1]->type != GGML_TYPE_Q8_0 || op->src[2]->type != GGML_TYPE_Q8_0)) {
+                        return false;
+                    }
                 }
                 for (int i = 0; i < 6; i++) {
                     if (op->src[i] == nullptr || op->src[i]->type != GGML_TYPE_F32) {

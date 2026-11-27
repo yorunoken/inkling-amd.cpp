@@ -2311,6 +2311,17 @@ extern "C" {
             float                 scale,
             int64_t               rel_extent);
 
+    // Banded attention with an in-kernel relative projection, when the device supports it.
+    GGML_API struct ggml_tensor * ggml_flash_attn_ext_banded_projected(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * mask,
+            struct ggml_tensor  * rel_queries,
+            struct ggml_tensor  * rel_table,
+            float                 scale);
+
     // same as ggml_flash_attn_ext, but each q slice attends to its own list of K/V rows
     // q:       [n_embd_k, n_batch, n_head,    ne3]
     // k:       [n_embd_k, n_rows,  n_head_kv, 1  ] shared by all q slices

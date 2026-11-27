@@ -640,9 +640,20 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
                         mask->nb[1], mask->nb[2], mask->nb[3], 0));
             }
             // exp(s + b)/(exp(t) + sum(exp(s + b))): the dense mask b - t with a zero sink
-            ggml_tensor * rel_b = ggml_mul_mat(ctx0, layer.attn_rel_bias, Rcur);
-            rel_b = ggml_reshape_4d(ctx0, rel_b, rel_b->ne[0], n_head, n_tokens, 1);
-            cur = ggml_flash_attn_ext_banded(ctx0, q_fa, k_fa, v_fa, m, rel_b, 1.0f/sqrtf(n_embd_head), rel_b->ne[0]);
+            cur = nullptr;
+            static const bool project_in_fa = getenv("GGML_VK_FA_PROJECT_REL_BIAS") != nullptr;
+            if (project_in_fa && !indexed && !inp->kv_rot[is_swa] && n_tokens >= 64 && model.dev_layer(il)) {
+                ggml_tensor * fused = ggml_flash_attn_ext_banded_projected(
+                        ctx0, q_fa, k_fa, v_fa, m, Rcur, layer.attn_rel_bias, 1.0f/sqrtf(n_embd_head));
+                if (ggml_backend_dev_supports_op(model.dev_layer(il), fused)) {
+                    cur = fused;
+                }
+            }
+            if (!cur) {
+                ggml_tensor * rel_b = ggml_mul_mat(ctx0, layer.attn_rel_bias, Rcur);
+                rel_b = ggml_reshape_4d(ctx0, rel_b, rel_b->ne[0], n_head, n_tokens, 1);
+                cur = ggml_flash_attn_ext_banded(ctx0, q_fa, k_fa, v_fa, m, rel_b, 1.0f/sqrtf(n_embd_head), rel_b->ne[0]);
+            }
             if (indexed) {
                 ggml_flash_attn_ext_banded_set_rel_pos(cur, rel_pos);
             } else if (inp->kv_rot[is_swa]) {
