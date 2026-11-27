@@ -270,8 +270,10 @@ struct vk_op_inkling_mix_push_constants {
 
 struct vk_op_conv_step_push_constants {
     uint32_t nc;
+    uint32_t nt;
     uint32_t n_k;
     uint32_t nbx1; uint32_t nbxk; uint32_t nbbk;
+    uint32_t nbxt; uint32_t nbbt;
     uint32_t nbp0; uint32_t nbp1;
     uint32_t nbw1;
     uint32_t has_res;

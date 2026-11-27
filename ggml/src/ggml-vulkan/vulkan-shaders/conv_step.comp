@@ -1,6 +1,6 @@
 #version 450
 
-// Fused single-token short convolution step of Inkling 2, one thread per channel:
+// Fused short convolution of Inkling 2, one thread per channel and token tile:
 //
 //   x      = sum_k a[c, k]*b[k]   (OUT_PROD, the weighted expert sum)  or  the input column
 //   window = [past[c, 0..2], x]   (CONCAT)
@@ -12,14 +12,18 @@
 // so the result is bit-identical.
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint TILE_TOKENS = 1;
 
 layout(push_constant) uniform parameter
 {
     uint nc;      // channels
+    uint nt;      // tokens
     uint n_k;     // OUT_PROD terms, 0: x is a column
     uint nbx1;    // x channel stride (column) or a's channel stride, in elements
     uint nbxk;    // a's term stride
     uint nbbk;    // b's term stride
+    uint nbxt;    // x's token stride
+    uint nbbt;    // b's token stride
     uint nbp0;    // past element stride
     uint nbp1;    // past channel stride
     uint nbw1;    // conv weight channel stride
@@ -35,33 +39,50 @@ layout(binding = 4, std430) writeonly buffer S { float data_s[]; };
 layout(binding = 5, std430) readonly buffer R { float data_r[]; };
 layout(binding = 6, std430) writeonly buffer D { float data_d[]; };
 
-void main() {
-    const uint c = gl_GlobalInvocationID.x;
-    if (c >= p.nc) {
-        return;
+float read_input(uint c, int t) {
+    if (t < 0) {
+        return data_p[p.p_off + c*p.nbp1 + uint(t + 3)*p.nbp0];
     }
 
     float x;
     if (p.n_k != 0) {
         float sum = 0.0f;
         for (uint k = 0; k < p.n_k; k++) {
-            sum += data_x[p.x_off + c*p.nbx1 + k*p.nbxk] * data_b[p.b_off + k*p.nbbk];
+            sum += data_x[p.x_off + uint(t)*p.nbxt + c*p.nbx1 + k*p.nbxk] *
+                   data_b[p.b_off + uint(t)*p.nbbt + k*p.nbbk];
         }
         x = sum;
     } else {
-        x = data_x[p.x_off + c*p.nbx1];
+        x = data_x[p.x_off + uint(t)*p.nbxt + c*p.nbx1];
+    }
+    return x;
+}
+
+void main() {
+    const uint c = gl_GlobalInvocationID.x;
+    if (c >= p.nc) {
+        return;
     }
 
-    const uint p0 = p.p_off + c*p.nbp1;
-    const vec4 window = vec4(data_p[p0], data_p[p0 + p.nbp0], data_p[p0 + 2*p.nbp0], x);
-    data_s[p.s_off + 3*c]     = window.y;
-    data_s[p.s_off + 3*c + 1] = window.z;
-    data_s[p.s_off + 3*c + 2] = window.w;
-
+    const uint start = TILE_TOKENS == 1 ? 0 : gl_WorkGroupID.y * TILE_TOKENS;
+    const uint end = TILE_TOKENS == 1 ? 1 : min(start + TILE_TOKENS, p.nt);
     const uint w0 = p.w_off + c*p.nbw1;
-    float y = dot(window, vec4(data_w[w0], data_w[w0 + 1], data_w[w0 + 2], data_w[w0 + 3]));
-    if (p.has_res != 0) {
-        y = data_r[p.r_off + c] + y;
+    const vec4 weights = vec4(data_w[w0], data_w[w0 + 1], data_w[w0 + 2], data_w[w0 + 3]);
+    vec3 history = vec3(read_input(c, int(start) - 3), read_input(c, int(start) - 2), read_input(c, int(start) - 1));
+    for (uint t = start; t < end; ++t) {
+        const vec4 window = vec4(history, read_input(c, int(t)));
+        const uint out_idx = t*p.nc + c;
+        float y = dot(window, weights);
+        if (p.has_res != 0) {
+            y = data_r[p.r_off + out_idx] + y;
+        }
+        data_d[p.d_off + out_idx] = y;
+        history = window.yzw;
     }
-    data_d[p.d_off + c] = y;
+    if (end == p.nt) {
+        const uint state_idx = p.s_off + 3*c;
+        data_s[state_idx]     = history.x;
+        data_s[state_idx + 1] = history.y;
+        data_s[state_idx + 2] = history.z;
+    }
 }

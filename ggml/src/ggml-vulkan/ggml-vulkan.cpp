@@ -4111,7 +4111,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         (!device->subgroup_size_control || (device->subgroup_min_size <= 64 && device->subgroup_max_size >= 64))) {
         ggml_vk_create_pipeline(device, device->pipeline_inkling_mix_f32, "inkling_mix_f32", inkling_mix_f32_len, inkling_mix_f32_data, "main", 5, sizeof(vk_op_inkling_mix_push_constants), {1, 1, 1}, {}, 1, false, true, device->subgroup_size_control ? 64 : 0);
     }
-    ggml_vk_create_pipeline(device, device->pipeline_conv_step_f32, "conv_step_f32", conv_step_f32_len, conv_step_f32_data, "main", 7, sizeof(vk_op_conv_step_push_constants), {256, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_conv_step_f32, "conv_step_f32", conv_step_f32_len, conv_step_f32_data, "main", 7, sizeof(vk_op_conv_step_push_constants), {256, 1, 1}, {1}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_conv_prefill_f32, "conv_prefill_f32", conv_step_f32_len, conv_step_f32_data, "main", 7, sizeof(vk_op_conv_step_push_constants), {256, 8, 1}, {8}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_control_mix_f32, "control_mix_f32", control_mix_f32_len, control_mix_f32_data, "main", 5, sizeof(vk_op_control_mix_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_row_norm_clip_f32, "row_norm_clip_f32", row_norm_clip_f32_len, row_norm_clip_f32_data, "main", 3, sizeof(vk_op_row_norm_clip_push_constants), {1, 1, 1}, { 64 }, 1);
 
@@ -8241,7 +8242,7 @@ static void ggml_vk_inkling_mix(ggml_backend_vk_context * ctx, vk_context& subct
         pc, { (uint32_t) dst->ne[2], 1, 1 });
 }
 
-// Inkling 2's single-token short-conv step, views in between:
+// Inkling 2's short-conv step, views in between:
 //   [OUT_PROD] CONCAT(past, x^T) VIEW(window tail) VIEW(state slot) CPY(tail -> state) SSM_CONV [RESHAPE.. ADD(res, conv)]
 struct vk_conv_step_match {
     int n = 0; // nodes in the range, 0: no match
@@ -8317,14 +8318,16 @@ static void ggml_vk_conv_step(ggml_backend_vk_context * ctx, vk_context& subctx,
     const ggml_tensor * res    = add ? (add->src[0] == conv || add->src[0]->view_src == conv ? add->src[1] : add->src[0]) : conv;
     ggml_tensor * dst = cgraph->nodes[node_idx + m.n - 1];
 
-    vk_pipeline pipeline = ctx->device->pipeline_conv_step_f32;
+    const uint32_t nt = conv->ne[1];
+    vk_pipeline pipeline = nt == 1 ? ctx->device->pipeline_conv_step_f32 : ctx->device->pipeline_conv_prefill_f32;
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
 
     auto off = [&](const ggml_tensor * t) { return get_misalign_bytes(ctx, t) / (uint32_t) sizeof(float); };
     const uint32_t nc = concat->ne[1];
     vk_op_conv_step_push_constants pc = {
-        nc, prod ? (uint32_t) x->ne[1] : 0u,
+        nc, nt, prod ? (uint32_t) x->ne[1] : 0u,
         prod ? ggml_vk_nb_elem(x, 0) : ggml_vk_nb_elem(x, 1), prod ? ggml_vk_nb_elem(x, 1) : 0u, prod ? ggml_vk_nb_elem(b, 1) : 0u,
+        prod ? ggml_vk_nb_elem(x, 2) : ggml_vk_nb_elem(x, 0), prod ? ggml_vk_nb_elem(b, 2) : 0u,
         ggml_vk_nb_elem(past, 0), ggml_vk_nb_elem(past, 1),
         ggml_vk_nb_elem(w, 1),
         add ? 1u : 0u,
@@ -8334,7 +8337,7 @@ static void ggml_vk_conv_step(ggml_backend_vk_context * ctx, vk_context& subctx,
         { ggml_vk_tensor_subbuffer(ctx, x, true), ggml_vk_tensor_subbuffer(ctx, b, true), ggml_vk_tensor_subbuffer(ctx, past, true),
           ggml_vk_tensor_subbuffer(ctx, w, true), ggml_vk_tensor_subbuffer(ctx, state, true), ggml_vk_tensor_subbuffer(ctx, res, true),
           ggml_vk_tensor_subbuffer(ctx, dst, true) },
-        pc, { nc, 1, 1 });
+        pc, { nc, nt, 1 });
 }
 
 // the fused CONTROL_MIX: nodes[i] is tanh(f), nodes[i + 5] the ADD that is written
@@ -15202,16 +15205,24 @@ static bool ggml_vk_can_fuse_conv_step(const struct ggml_cgraph * cgraph, int i,
     const ggml_tensor * w      = conv->src[1];
     const ggml_tensor * state  = cpy->src[1];
     const int64_t nc = concat->ne[1];
+    const int64_t nt = conv->ne[1];
+    static const bool disable_prefill = getenv("GGML_VK_DISABLE_CONV_PREFILL") != nullptr;
+    if (nt > 1 && (nt <= 32 || disable_prefill)) {
+        return false;
+    }
     auto f32 = [](const ggml_tensor * t) { return t->type == GGML_TYPE_F32; };
     if (!(f32(concat) && f32(past) && f32(xt) && f32(w) && f32(state) && f32(conv) && f32(tail) &&
-          ggml_get_op_params_i32(concat, 0) == 0 && concat->ne[0] == 4 && concat->ne[2] == 1 && concat->ne[3] == 1 &&
+          ggml_get_op_params_i32(concat, 0) == 0 && concat->ne[0] == nt + 3 && concat->ne[2] == 1 && concat->ne[3] == 1 &&
           past->ne[0] == 3 && past->ne[1] == nc && past->nb[0] % 4 == 0 && past->nb[1] % 4 == 0 &&
-          xt->ne[0] == 1 && xt->ne[1] == nc && xt->nb[1] % 4 == 0 &&
+          xt->ne[0] == nt && xt->ne[1] == nc && xt->nb[0] % 4 == 0 && xt->nb[1] % 4 == 0 &&
           tail->src[0] == concat && tail->ne[0] == 3 && tail->ne[1] == nc && tail->ne[2] == 1 &&
-          tail->view_offs == concat->nb[0] && tail->nb[1] == concat->nb[1] && ggml_is_contiguous(concat) &&
+          tail->view_offs == nt * concat->nb[0] && tail->nb[1] == concat->nb[1] && ggml_is_contiguous(concat) &&
           cpy->src[0] == tail && ggml_nelements(state) == 3*nc && ggml_is_contiguous(state) &&
           conv->src[0] == concat && w->ne[0] == 4 && w->ne[1] == nc && w->nb[0] == sizeof(float) && w->nb[1] % 4 == 0 &&
-          conv->ne[0] == nc && conv->ne[1] == 1 && conv->ne[2] == 1 && nc <= 65535*256)) {
+          conv->ne[0] == nc && conv->ne[2] == 1 && ggml_is_contiguous(conv) && nc <= 65535*256 && nt <= 65535*8)) {
+        return false;
+    }
+    if (nt > 1 && (past->view_src ? past->view_src : past) == (state->view_src ? state->view_src : state)) {
         return false;
     }
     // x is the OUT_PROD of the range (through views) or a column
@@ -15220,9 +15231,10 @@ static bool ggml_vk_can_fuse_conv_step(const struct ggml_cgraph * cgraph, int i,
         const ggml_tensor * a = prod->src[0];
         const ggml_tensor * b = prod->src[1];
         if (!(xt->view_src == prod && xt->view_offs == 0 && f32(prod) && f32(a) && f32(b) &&
-              prod->ne[0] == nc && ggml_nelements(prod) == nc && a->ne[0] == nc && a->ne[2] == 1 && a->ne[3] == 1 &&
+              prod->ne[0] == nc && prod->ne[1] == 1 && prod->ne[2] == nt && prod->ne[3] == 1 &&
+              a->ne[0] == nc && a->ne[2] == nt && a->ne[3] == 1 && a->nb[2] % 4 == 0 &&
               a->nb[0] == sizeof(float) && a->nb[1] % 4 == 0 && b->ne[0] == 1 && b->ne[1] == a->ne[1] &&
-              b->ne[2] == 1 && b->ne[3] == 1 && b->nb[1] % 4 == 0)) {
+              b->ne[2] == nt && b->ne[3] == 1 && b->nb[1] % 4 == 0 && b->nb[2] % 4 == 0)) {
             return false;
         }
     } else if (xt->view_src && (xt->view_src->op == GGML_OP_NONE || ggml_nelements(xt->view_src) < nc)) {
@@ -15231,8 +15243,11 @@ static bool ggml_vk_can_fuse_conv_step(const struct ggml_cgraph * cgraph, int i,
     if (m.add >= 0) {
         const ggml_tensor * add = cgraph->nodes[m.add];
         const ggml_tensor * res = add->src[0] == conv || add->src[0]->view_src == conv ? add->src[1] : add->src[0];
-        if (!(f32(add) && f32(res) && ggml_nelements(add) == nc && add->ne[0] == nc && ggml_is_contiguous(add) &&
+        if (!(f32(add) && f32(res) && ggml_nelements(add) == nc * nt && add->ne[0] == nc && ggml_is_contiguous(add) &&
               ggml_are_same_shape(res, add) && ggml_is_contiguous(res))) {
+            return false;
+        }
+        if (m.prod >= 0 && (res->view_src ? res->view_src : res) == cgraph->nodes[m.prod]) {
             return false;
         }
     }
@@ -17359,7 +17374,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         }
         return true;
     };
-    // single-token short-conv steps (variable length, views in between): kept in order like the fixed patterns
+    // Short-conv steps (variable length, views in between) stay in order like the fixed patterns.
     std::vector<int> conv_step_len(graph->n_nodes, 0);
     std::vector<bool> in_conv_step(graph->n_nodes, false);
     for (int s = 0; s < graph->n_nodes; ++s) {

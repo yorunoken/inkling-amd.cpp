@@ -4340,12 +4340,13 @@ struct test_inkling_mix : public test_case {
     }
 };
 
-// Inkling 2's single-token short-conv step: [OUT_PROD] CONCAT(past, x^T), the window tail copied into the state,
+// Inkling 2's short-conv step: [OUT_PROD] CONCAT(past, x^T), the window tail copied into the state,
 // SSM_CONV, [ADD of a residual] (one fused op on Vulkan)
 struct test_conv_step : public test_case {
     const int64_t n_channels;
     const bool prod;
     const bool add;
+    const int64_t n_tokens;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -4355,41 +4356,42 @@ struct test_conv_step : public test_case {
     bool run_whole_graph() override { return true; }
 
     std::string vars() override {
-        return VARS_TO_STR3(n_channels, prod, add);
+        return VARS_TO_STR4(n_channels, prod, add, n_tokens);
     }
 
-    test_conv_step(int64_t n_channels = 2304, bool prod = false, bool add = false)
-        : n_channels(n_channels), prod(prod), add(add) {}
+    test_conv_step(int64_t n_channels = 2304, bool prod = false, bool add = false, int64_t n_tokens = 1)
+        : n_channels(n_channels), prod(prod), add(add), n_tokens(n_tokens) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t C = n_channels;
+        const int64_t T = n_tokens;
         // the past inputs of these channels inside a wider history, like the recurrent state of several convs
         ggml_tensor * hist = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 3, 3*C, 1);
         ggml_set_name(hist, "hist");
         ggml_tensor * past = ggml_view_3d(ctx, hist, 3, C, 1, hist->nb[1], hist->nb[2], C*hist->nb[1]);
         ggml_tensor * x;
         if (prod) {
-            ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, 8);
-            ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, 8);
+            ggml_tensor * a = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, C, 8, T);
+            ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, 8, T);
             x = ggml_out_prod(ctx, a, b);
         } else {
-            x = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, C);
+            x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, T);
             ggml_set_param(x);
             x = ggml_scale(ctx, x, 1.0f);
         }
-        ggml_tensor * window = ggml_concat(ctx, past, ggml_transpose(ctx, ggml_reshape_3d(ctx, x, C, 1, 1)), 0);
+        ggml_tensor * window = ggml_concat(ctx, past, ggml_transpose(ctx, ggml_reshape_3d(ctx, x, C, T, 1)), 0);
         ggml_tensor * state  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3*C*2);
         ggml_set_name(state, "state");
-        ggml_tensor * tail = ggml_view_3d(ctx, window, 3, C, 1, window->nb[1], window->nb[2], ggml_row_size(window->type, 1));
+        ggml_tensor * tail = ggml_view_3d(ctx, window, 3, C, 1, window->nb[1], window->nb[2], ggml_row_size(window->type, T));
         ggml_tensor * cell = ggml_view_2d(ctx, state, 3*C, 1, state->nb[1], 3*C*sizeof(float));
         // the state store is expanded before the conv, as build_conv_state_store does
         if (gf) {
             ggml_build_forward_expand(gf, ggml_cpy(ctx, tail, cell));
         }
         ggml_tensor * w    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, C);
-        ggml_tensor * out  = ggml_reshape_2d(ctx, ggml_ssm_conv(ctx, window, w), C, 1);
+        ggml_tensor * out  = ggml_reshape_2d(ctx, ggml_ssm_conv(ctx, window, w), C, T);
         if (add) {
-            out = ggml_add(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, 1), out);
+            out = ggml_add(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, T), out);
         }
         ggml_set_name(out, "out");
         return out;
@@ -13135,6 +13137,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    test_cases.emplace_back(new test_conv_step(1000, true, true, 33));
+    test_cases.emplace_back(new test_conv_step(1024, false, false, 512));
+    test_cases.emplace_back(new test_conv_step(2304, true, false, 2048));
     test_cases.emplace_back(new test_row_norm_clip({128, 24, 1, 1}, 6.0f, false));
     test_cases.emplace_back(new test_row_norm_clip({128, 8, 7, 1}, 6.0f, false));
     test_cases.emplace_back(new test_row_norm_clip({16, 24, 5, 1}, 2.0f, false));
