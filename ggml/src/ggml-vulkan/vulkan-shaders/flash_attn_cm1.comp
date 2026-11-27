@@ -223,7 +223,15 @@ void main() {
             mask_cache[idx] = f16vec4(0);
         }
 
-        if (MASK_ENABLE) {
+        if ((Flags & 1024u) != 0) {
+            // Each subgroup checks the same complete tile of the shared GQA mask.
+            const uint32_t mask_base = m_offset + j * Bc;
+            const float m = float(data_m[mask_base + gl_SubgroupInvocationID]);
+            if (subgroupAll(max(NEG_FLT_MAX_OVER_2, m) <= NEG_FLT_MAX_OVER_2)) {
+                continue;
+            }
+            mask_cache[0] = f16vec4(data_m[mask_base + tid / (Br / 4)]);
+        } else if (MASK_ENABLE) {
             if (USE_MASK_OPT && mask_opt_idx != j / 16) {
                 mask_opt_idx = j / 16;
                 mask_opt = data_mask_opt[mo_offset + mask_opt_idx];

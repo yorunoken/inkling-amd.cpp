@@ -1445,6 +1445,9 @@ vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_
                                                   ggml_type k_type, ggml_type v_type, uint32_t rel_extent, bool indexed_rel) {
     const bool old_amd_windows = device->vendor_id == VK_VENDOR_ID_AMD && device->driver_id == vk::DriverId::eAmdProprietary &&
                                  (device->architecture == AMD_GCN || device->architecture == AMD_RDNA1 || device->architecture == AMD_RDNA2);
+    static const bool disable_indexed_mask = getenv("GGML_VK_DISABLE_INDEXED_MASK_SUBGROUP") != nullptr;
+    const bool subgroup_mask = !disable_indexed_mask && indexed_rel && use_mask && !gqa_head_mask && aligned && !use_mask_opt && !use_sparse &&
+        params.subgroup_size == params.block_cols && params.workgroup_size == params.block_cols * params.block_rows / 4;
 
     uint32_t flags = (use_mask_opt      ? 1 : 0) |
                      (use_mask          ? 2 : 0) |
@@ -1455,7 +1458,8 @@ vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_
                      (params.flip       ? 64 : 0) |
                      (params.flip_direct ? 128 : 0) |
                      (gqa_head_mask     ? 256 : 0) |
-                     (indexed_rel       ? 512 : 0);
+                     (indexed_rel       ? 512 : 0) |
+                     (subgroup_mask     ? 1024 : 0);
 
     const uint32_t subgroup_size = params.disable_subgroups ? 0 : params.subgroup_size;
 
