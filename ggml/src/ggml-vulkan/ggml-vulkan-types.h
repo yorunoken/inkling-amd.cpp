@@ -1465,6 +1465,7 @@ struct ggml_backend_vk_context {
         std::vector<std::pair<const ggml_tensor *, uint32_t>> pending;                     // weight, readback slot
         std::vector<uint32_t> pending_n;                                                    // ids per readback slot
         std::unordered_map<const ggml_tensor *, uint32_t> ids_slot;                         // ids tensor -> slot, this graph
+        bool pending_prefill = false;
         uint64_t tokens = 0;
         uint64_t since_prompt = 0, since_refresh = 0;                                      // decode steps
         uint64_t stat_hits = 0, stat_picks = 0, stat_tokens = 0;

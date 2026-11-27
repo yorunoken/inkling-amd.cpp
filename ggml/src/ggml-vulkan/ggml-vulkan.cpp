@@ -8512,6 +8512,40 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
     }
 }
 
+static void ggml_vk_ec_sample_prompt(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * weights, const ggml_tensor * ids) {
+    auto & ec = ctx->ec;
+    const uint32_t picks = ids->ne[0];
+    if (!ec.readback || ids->nb[0] != sizeof(int32_t) || picks == 0 || picks > 64) {
+        return;
+    }
+    auto it = ec.ids_slot.find(ids);
+    if (it == ec.ids_slot.end()) {
+        if (ec.pending_n.size() == 256) {
+            return;
+        }
+        const uint32_t rows = std::min<int64_t>({ 8, 64 / picks, ids->ne[1] });
+        const uint32_t slot = ec.pending_n.size();
+        it = ec.ids_slot.emplace(ids, slot).first;
+        ec.pending_n.push_back(rows * picks);
+
+        auto * buf = (ggml_backend_vk_buffer_context *) ids->buffer->context;
+        const size_t src = vk_tensor_offset(ids) + ids->view_offs + (ids->ne[1] - rows) * ids->nb[1];
+        const size_t dst = slot * 64 * sizeof(int32_t);
+        const size_t row_size = picks * sizeof(int32_t);
+        ggml_vk_sync_buffers(ctx, subctx);
+        if (ids->nb[1] == row_size) {
+            ggml_vk_buffer_copy_async(subctx, ec.readback, dst, buf->dev_buffer, src, rows * row_size);
+        } else {
+            for (uint32_t row = 0; row < rows; ++row) {
+                ggml_vk_buffer_copy_async(subctx, ec.readback, dst + row * row_size, buf->dev_buffer, src + row * ids->nb[1], row_size);
+            }
+        }
+        ggml_vk_sync_buffers(ctx, subctx);
+    }
+    ec.pending.emplace_back(weights, it->second);
+    ec.pending_prefill = true;
+}
+
 static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
     VK_LOG_DEBUG("ggml_vk_mul_mat_id_q_f16((" << src0 << ", name=" << src0->name << ", type=" << src0->type << ", ne0=" << src0->ne[0] << ", ne1=" << src0->ne[1] << ", ne2=" << src0->ne[2] << ", ne3=" << src0->ne[3] << ", nb0=" << src0->nb[0] << ", nb1=" << src0->nb[1] << ", nb2=" << src0->nb[2] << ", nb3=" << src0->nb[3];
     std::cerr << "), (" << src1 << ", name=" << src1->name << ", type=" << src1->type << ", ne0=" << src1->ne[0] << ", ne1=" << src1->ne[1] << ", ne2=" << src1->ne[2] << ", ne3=" << src1->ne[3] << ", nb0=" << src1->nb[0] << ", nb1=" << src1->nb[1] << ", nb2=" << src1->nb[2] << ", nb3=" << src1->nb[3];
@@ -8861,6 +8895,11 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
         stride_batch_x, stride_batch_y, ne20*ne21,
         n_as, nei0, nei1, nbi1 / ggml_type_size(ids->type), ne11, row_ids_offset, max_tiles
     );  // NOLINT
+
+    static const bool seed_prompt = getenv("GGML_VK_EXPERT_CACHE_SEED_PROMPT") != nullptr;
+    if (seed_prompt && src0 == ctx->stage_src) {
+        ggml_vk_ec_sample_prompt(ctx, subctx, src0, ids);
+    }
 
     if (x_non_contig || qx_needs_dequant) {
         ctx->prealloc_x_need_sync = true;
@@ -16753,6 +16792,15 @@ static void ggml_vk_ec_update(ggml_backend_vk_context * ctx, bool readback_ready
     if (ec.pending.empty()) {
         return;
     }
+    const bool prefill = ec.pending_prefill;
+    ec.pending_prefill = false;
+    if (prefill && ctx->stage_blocks_cache) {
+        // The next ubatch supplies a newer routing sample.
+        ec.pending.clear();
+        ec.pending_n.clear();
+        ec.ids_slot.clear();
+        return;
+    }
     if (!readback_ready) {
         const auto t_wait = std::chrono::steady_clock::now();
         ggml_vk_synchronize(ctx);
@@ -16766,12 +16814,12 @@ static void ggml_vk_ec_update(ggml_backend_vk_context * ctx, bool readback_ready
         for (uint32_t k = 0; k < ec.pending_n[slot]; k++) {
             const int32_t e = ids[slot * 64 + k];
             if (e >= 0 && e < w->ne[2]) {
-                scores[e] = scores[e].value_or(0.0f) + 1.0f;
-                if (stats) {
+                scores[e] = scores[e].value_or(0.0f) + (prefill ? 2.0f : 1.0f);
+                if (stats && !prefill) {
                     const size_t off = vk_tensor_offset(w) + w->view_offs + (size_t) e * w->nb[2] + w->nb[2] / 2;
                     ec.stat_hits += ec.resident.count({ bc, off / ec.page_size });
                 }
-                ec.stat_picks++;
+                ec.stat_picks += !prefill;
             }
         }
     }
@@ -16794,10 +16842,12 @@ static void ggml_vk_ec_update(ggml_backend_vk_context * ctx, bool readback_ready
     static const uint32_t interval      = getenv("GGML_VK_EXPERT_CACHE_INTERVAL") ? std::stoul(getenv("GGML_VK_EXPERT_CACHE_INTERVAL")) : 16;
     static const uint32_t interval_long = getenv("GGML_VK_EXPERT_CACHE_INTERVAL_LONG") ? std::stoul(getenv("GGML_VK_EXPERT_CACHE_INTERVAL_LONG")) : 64;
     static const float decay = getenv("GGML_VK_EXPERT_CACHE_DECAY") ? std::stof(getenv("GGML_VK_EXPERT_CACHE_DECAY")) : 0.85f;
-    ++ec.tokens;
-    ++ec.since_prompt;
-    if (++ec.since_refresh < (ec.since_prompt < 256 ? interval : interval_long) && !ec.refill) {
-        return;
+    if (!prefill) {
+        ++ec.tokens;
+        ++ec.since_prompt;
+        if (++ec.since_refresh < (ec.since_prompt < 256 ? interval : interval_long) && !ec.refill) {
+            return;
+        }
     }
     ec.since_refresh = 0;
     ec.refill = false;
