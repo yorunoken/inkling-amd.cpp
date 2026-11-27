@@ -96,6 +96,13 @@ struct vk_mat_mat_id_push_constants {
     uint32_t row_ids_offset;
 };
 
+struct vk_situ_epilogue_push_constants {
+    vk_mat_mat_id_push_constants matmul;
+    float alpha;
+    float limit;
+    uint32_t scaled;
+};
+
 struct vk_mat_vec_id_push_constants {
     uint32_t ncols;
     uint32_t stride_a;

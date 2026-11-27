@@ -2,15 +2,10 @@
 
 #include "glu_head.glsl"
 
-// situ(a, b) = beta*tanh(a/beta)*sigmoid(a) * (lb > 0 ? lb*tanh(b/lb) : b); beta in alpha, lb in limit
-float situ_tanh(float x) {
-    return 1.0f - 2.0f / (exp(2.0f*x) + 1.0f);
-}
+#include "situ_func.glsl"
 
 float op(float a, float b) {
-    const float act = p.alpha * situ_tanh(a / p.alpha) / (1.0f + exp(-a));
-    const float up  = p.limit > 0.0f ? p.limit * situ_tanh(b / p.limit) : b;
-    return act * up;
+    return situ(a, b, p.alpha, p.limit);
 }
 
 #include "glu_main.glsl"

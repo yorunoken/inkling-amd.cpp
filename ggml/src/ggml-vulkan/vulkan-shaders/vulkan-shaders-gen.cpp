@@ -638,6 +638,11 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
                      || tname == "q3_k" || tname == "q4_k" || tname == "q5_k" || tname == "q6_k" || tname == "nvfp4"
                      || tname == "iq3_xxs" || tname == "iq2_s")) {
             string_to_spv(shader_name + "_" + tname + "_q8_1", "mul_mmq_cm1.comp", merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"D_TYPE", "float"}, {"D_TYPE_VEC4", "vec4"}}), fp16, coopmat, coopmat2, f16acc);
+            if (matmul_id_type == MatMulIdType::SUBGROUP && (tname == "iq3_xxs" || tname == "iq2_s")) {
+                string_to_spv("matmul_id_situ_" + tname, "mul_mmq_cm1.comp",
+                    merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"D_TYPE", "float"},
+                        {"D_TYPE_VEC4", "vec4"}, {"SITU_EPILOGUE", "1"}}), fp16, coopmat, coopmat2, f16acc);
+            }
         }
 
         if (is_lut_quant(tname)) {

@@ -282,10 +282,11 @@ struct vk_matmul_pipeline_key {
     bool mul_mat_id;
     bool f16acc;
     bool stream_k = false;
+    bool situ = false;
 
     bool operator<(const vk_matmul_pipeline_key & o) const {
-        return std::tie(type_a, type_b, mul_mat_id, f16acc, stream_k)
-             < std::tie(o.type_a, o.type_b, o.mul_mat_id, o.f16acc, o.stream_k);
+        return std::tie(type_a, type_b, mul_mat_id, f16acc, stream_k, situ)
+             < std::tie(o.type_a, o.type_b, o.mul_mat_id, o.f16acc, o.stream_k, o.situ);
     }
 };
 
@@ -1394,6 +1395,7 @@ struct vk_graph_node_plan {
     bool fused_hc_post_gate {};
     bool fused_row_norm_clip {};
     bool fused_control_mix {};
+    bool fused_situ_epilogue {};
     bool fused_inkling_mix {};
     bool fused_conv_step {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};

@@ -2639,6 +2639,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             cb(gate_up, "ffn_moe_gate_up", il);
             if (w_s) {
                 gate_up_s = build_w_scale_rows(w_s, ids, gate_up->ne[2]);
+                if (n_tokens >= 64 && getenv("GGML_VK_SITU_EPILOGUE")) {
+                    ggml_build_forward_expand(gf, gate_up_s);
+                }
             }
 
             if (gate_up_exps_b) {
