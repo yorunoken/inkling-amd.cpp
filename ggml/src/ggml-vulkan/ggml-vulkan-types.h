@@ -1436,6 +1436,7 @@ struct ggml_backend_vk_context {
     std::vector<int> stage_nodes;
     size_t stage_size = 0;
     bool stage_blocks_cache = false;
+    int first_system_matmul = 0;
     const ggml_tensor * stage_src = nullptr;
     vk_buffer stage_buf;
 

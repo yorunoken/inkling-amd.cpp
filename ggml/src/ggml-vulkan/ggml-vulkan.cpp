@@ -16748,14 +16748,16 @@ static void ggml_vk_ec_prepare(ggml_backend_vk_context * ctx, const ggml_cgraph 
 }
 
 // count the picks the last decode graphs read back, then every few tokens move the cache to the current top experts
-static void ggml_vk_ec_update(ggml_backend_vk_context * ctx) {
+static void ggml_vk_ec_update(ggml_backend_vk_context * ctx, bool readback_ready = false) {
     auto & ec = ctx->ec;
     if (ec.pending.empty()) {
         return;
     }
-    const auto t_wait = std::chrono::steady_clock::now();
-    ggml_vk_synchronize(ctx);
-    ec.stat_wait_us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t_wait).count();
+    if (!readback_ready) {
+        const auto t_wait = std::chrono::steady_clock::now();
+        ggml_vk_synchronize(ctx);
+        ec.stat_wait_us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t_wait).count();
+    }
     static const bool stats = getenv("GGML_VK_EXPERT_CACHE_STATS") != nullptr;
     const int32_t * ids = (const int32_t *) ec.readback->ptr;
     for (const auto & [w, slot] : ec.pending) {
@@ -16981,14 +16983,24 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     }
 
     ggml_vk_ec_prepare(ctx, cgraph, ctx->stage_blocks_cache);
-    ggml_vk_ec_update(ctx);
+    static const bool disable_deferred_update = getenv("GGML_VK_DISABLE_EXPERT_CACHE_DEFER_UPDATE") != nullptr;
+    bool cache_update_pending = !disable_deferred_update && !vk_perf_logger_enabled &&
+        !ctx->device->serialize_submissions && !ctx->ec.pending.empty() &&
+        !ctx->stage_blocks_cache && ctx->compute_ctx.expired() && !ctx->submit_pending;
+    if (!cache_update_pending) {
+        ggml_vk_ec_update(ctx);
+    }
     ctx->ec.stat_us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - cache_start).count();
-    if (!reuse_plan && !ctx->ec.failed) {
-        for (int i = 0; i < cgraph->n_nodes; i++) {
+    if (!reuse_plan) {
+        ctx->first_system_matmul = cgraph->n_nodes;
+        for (int i = 0; i < cgraph->n_nodes && !ctx->ec.failed; i++) {
             const ggml_tensor * node = cgraph->nodes[i];
             if (node->op == GGML_OP_MUL_MAT_ID && node->src[0]->buffer &&
-                node->src[0]->buffer->buft == &ctx->device->buffer_type_system && ggml_vk_use_mul_mat_vec_id(cgraph, i)) {
-                ggml_vk_ec_init(ctx, (ggml_backend_vk_buffer_context *) node->src[0]->buffer->context);
+                node->src[0]->buffer->buft == &ctx->device->buffer_type_system) {
+                ctx->first_system_matmul = std::min(ctx->first_system_matmul, i);
+                if (ggml_vk_use_mul_mat_vec_id(cgraph, i)) {
+                    ggml_vk_ec_init(ctx, (ggml_backend_vk_buffer_context *) node->src[0]->buffer->context);
+                }
             }
         }
     }
@@ -17065,6 +17077,13 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     // small graphs gain nothing from splitting, each submit costs CPU time
     uint64_t flops_per_submit = ctx->last_total_flops < 1'000'000'000ULL ? 0 :
         std::clamp(ctx->last_total_flops / 40u, std::min<uint64_t>(100'000'000ULL, flops_cap), flops_cap);
+    // Previous picks are ready. Score and refresh while the prefix runs, before any mirror is used again.
+    auto const update_cache = [&] {
+        const auto t0 = std::chrono::steady_clock::now();
+        ggml_vk_ec_update(ctx, true);
+        ctx->ec.stat_us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+        cache_update_pending = false;
+    };
 
     auto const submit_after = [&](int start, int end) {
         if (ctx->device->serialize_submissions) {
@@ -17093,6 +17112,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         if (vk_gap.first_pending) {
             vk_gap.first_us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - vk_gap.entry).count();
             vk_gap.first_pending = false;
+        }
+        if (cache_update_pending) {
+            update_cache();
         }
         if (submit_count < 3) {
             flops_per_submit *= 2;
@@ -17156,6 +17178,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         if (cache_plan && !reuse_plan) {
             ctx->graph_plan[i] = node_plan;
         }
+        if (cache_update_pending && i + (int) node_plan.num_additional_fused_ops >= ctx->first_system_matmul) {
+            update_cache();
+        }
 
         {
             const auto node_flops = node_plan.flops;
@@ -17181,6 +17206,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         // Signal the almost_ready fence when the graph is mostly complete (< 20% remaining)
         bool almost_ready = (cgraph->n_nodes - i) < cgraph->n_nodes / 5;
         bool submit = (submitted_nodes >= ctx->device->max_nodes_per_submit) ||
+                      (cache_update_pending && submit_count == 0 && submitted_nodes >= 32) ||
                       (flops_per_submit != 0 && batch_flops >= flops_per_submit) ||
                       (i + ctx->node_plan.num_additional_fused_ops >= last_node) ||
                       (almost_ready && !ctx->almost_ready_fence_pending);
@@ -17268,6 +17294,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     }
 
     ctx->last_total_flops = total_flops;
+    if (cache_update_pending) {
+        update_cache();
+    }
 
     if (vk_perf_logger_enabled) {
         // End the command buffer and submit/wait
