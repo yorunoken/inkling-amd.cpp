@@ -747,7 +747,12 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             }
         }
 
-        cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, inputs[0])));
+        ggml_tensor * attn_gate = ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, inputs[0]));
+        static const bool fuse_attn_gate = getenv("GGML_VK_INKLING_ATTN_GATE") != nullptr;
+        if (fuse_attn_gate) {
+            ggml_build_forward_expand(gf, cur);
+        }
+        cur = ggml_mul(ctx0, cur, attn_gate);
         cur = convolve(build_lora_mm(layer.wo, cur), layer.attn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa);
         ggml_build_forward_expand(gf, cur);
         cb(cur, "attn_out", il);

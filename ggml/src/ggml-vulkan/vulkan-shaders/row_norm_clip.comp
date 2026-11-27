@@ -25,13 +25,21 @@ layout(push_constant) uniform parameter
     float bias;
     float cmin;
     float cmax;
+    uint mul_offset;
+    uint mul_stride;
 };
 
 layout(binding = 0, std430) readonly buffer X { float data_x[]; };
 layout(binding = 1, std430) readonly buffer L { float data_l[]; };
 layout(binding = 2, std430) writeonly buffer D { float data_d[]; };
+layout(binding = 3, std430) readonly buffer M { float data_m[]; };
 
 shared float sums[BLOCK_SIZE];
+
+float read_x(uint xb, uint i0, uint row) {
+    const float x = data_x[xb + i0];
+    return mul_stride != 0 ? x * data_m[mul_offset + row * mul_stride + i0] : x;
+}
 
 void main() {
     const uint tid = gl_LocalInvocationID.x;
@@ -43,7 +51,7 @@ void main() {
 
     float s = 0.0f;
     for (uint i0 = tid; i0 < ne00; i0 += BLOCK_SIZE) {
-        const float v = data_x[xb + i0];
+        const float v = read_x(xb, i0, i1);
         s += v*v;
     }
     sums[tid] = s;
@@ -60,6 +68,6 @@ void main() {
 
     const uint db = d_offset + i1*nbd1 + i2*nbd2 + i3*nbd3;
     for (uint i0 = tid; i0 < ne00; i0 += BLOCK_SIZE) {
-        data_d[db + i0] = data_x[xb + i0]*factor;
+        data_d[db + i0] = read_x(xb, i0, i1)*factor;
     }
 }

@@ -273,6 +273,7 @@ struct vk_op_inkling_mix_push_constants {
     uint32_t nbs1; uint32_t nbs2; uint32_t nbc2; uint32_t nbd2;
     float eps;
     float scale;
+    float post_eps;
 };
 
 struct vk_op_conv_step_push_constants {
@@ -299,6 +300,8 @@ struct vk_op_row_norm_clip_push_constants {
     float bias;
     float cmin;
     float cmax;
+    uint32_t mul_offset;
+    uint32_t mul_stride;
 };
 
 struct vk_op_top_k_mask_push_constants {

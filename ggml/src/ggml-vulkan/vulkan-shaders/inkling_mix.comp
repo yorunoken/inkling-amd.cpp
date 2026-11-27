@@ -16,6 +16,8 @@
 // there are at most 8 rows. All global loads are issued first, so the chain costs one memory round trip.
 
 layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const bool MIX_TAIL = false;
+layout(constant_id = 1) const bool POST_NORM = false;
 
 layout(push_constant) uniform parameter
 {
@@ -27,6 +29,7 @@ layout(push_constant) uniform parameter
     uint nbd2;     // dst token stride
     float eps;
     float scale;
+    float post_eps;
 } p;
 
 layout(binding = 0, std430) readonly buffer S { float data_s[]; };
@@ -34,15 +37,16 @@ layout(binding = 1, std430) readonly buffer C { float data_c[]; };
 layout(binding = 2, std430) readonly buffer Q { vec4 data_q[]; };
 layout(binding = 3, std430) readonly buffer S4 { vec4 data_s4[]; };
 layout(binding = 4, std430) writeonly buffer D { float data_d[]; };
+layout(binding = 5, std430) readonly buffer W { float data_w[]; };
 
 const uint MAX_ITERS = 8;  // columns per thread: ne0 <= 4096
 const uint MAX_STEPS = 16; // 256-column mat-vec steps per lane
-const uint MAX_STACK = 7;
+const uint MAX_STACK = MIX_TAIL ? 8 : 7;
 
 shared vec4  normed4[MAX_STEPS*64];
 shared float sumsh[16];
 shared float vals[64];
-shared float weights[MAX_STACK + 1];
+shared float weights[8];
 
 void main() {
     const uint tid    = gl_LocalInvocationID.x;
@@ -54,7 +58,8 @@ void main() {
     const uint c0     = token*p.nbc2;
     const uint s0     = token*p.nbs2;
     const uint n_stack = p.n_stack;
-    const uint n_rows  = n_stack + 1;
+    const uint n_rows  = MIX_TAIL ? n_stack : n_stack + 1;
+    const uint query  = gl_WorkGroupID.y;
 
     // loads: this thread's columns tid + 512*idx of cur and of every stacked row (rms_norm and out_prod layout),
     // and for a stacked row's subgroup that row and the query in the mat-vec layout
@@ -63,7 +68,7 @@ void main() {
     [[unroll]] for (uint idx = 0; idx < MAX_ITERS; ++idx) {
         const uint col = tid + 512*idx;
         xc[idx] = 0.0f;
-        if (col < ncols) {
+        if (!MIX_TAIL && col < ncols) {
             xc[idx] = data_c[c0 + col];
         }
         [[unroll]] for (uint k = 0; k < MAX_STACK; ++k) {
@@ -78,39 +83,41 @@ void main() {
     const bool row_wave = wave < n_rows;
     [[unroll]] for (uint i = 0; i < MAX_STEPS; ++i) {
         if (row_wave && i < steps) {
-            qv[i] = data_q[i*64 + lane];
+            qv[i] = data_q[query*ncols/4 + i*64 + lane];
             if (wave < n_stack) {
                 rv[i] = data_s4[(s0 + wave*p.nbs1)/4 + i*64 + lane];
             }
         }
     }
 
-    // rms_norm.comp's sum of squares as instantiated for 5..8 blocks of 512 (the fixed count decides how the
-    // compiler contracts it)
-    float sum = 0.0f;
-    [[unroll]] for (uint col = tid, idx = 0; idx < 8; col += 512, ++idx) {
-        float xi = 0.0f;
-        if (col < ncols) {
-            xi = xc[idx];
-        }
-        sum += xi * xi;
-    }
-    sum = subgroupAdd(sum);
-    if (subgroupElect()) {
-        sumsh[wave] = sum;
-    }
-    barrier();
-    sum = 0.0f;
-    for (uint i = lane; i < gl_NumSubgroups; i += gl_SubgroupSize) {
-        sum += sumsh[i];
-    }
-    sum = subgroupAdd(sum);
-
-    const float mean  = sum / float(ncols);
-    const float scale = inversesqrt(mean + p.eps);
     float nc[MAX_ITERS];
-    [[unroll]] for (uint idx = 0; idx < MAX_ITERS; ++idx) {
-        nc[idx] = scale * xc[idx];
+    if (!MIX_TAIL) {
+        // rms_norm.comp's sum of squares as instantiated for 5..8 blocks of 512 (the fixed count decides how the
+        // compiler contracts it)
+        float sum = 0.0f;
+        [[unroll]] for (uint col = tid, idx = 0; idx < 8; col += 512, ++idx) {
+            float xi = 0.0f;
+            if (col < ncols) {
+                xi = xc[idx];
+            }
+            sum += xi * xi;
+        }
+        sum = subgroupAdd(sum);
+        if (subgroupElect()) {
+            sumsh[wave] = sum;
+        }
+        barrier();
+        sum = 0.0f;
+        for (uint i = lane; i < gl_NumSubgroups; i += gl_SubgroupSize) {
+            sum += sumsh[i];
+        }
+        sum = subgroupAdd(sum);
+
+        const float mean  = sum / float(ncols);
+        const float scale = inversesqrt(mean + p.eps);
+        [[unroll]] for (uint idx = 0; idx < MAX_ITERS; ++idx) {
+            nc[idx] = scale * xc[idx];
+        }
     }
 
     // the stacked rows' scores need no norm: mul_mat_vec.comp's lane partials and one subgroupAdd
@@ -126,24 +133,26 @@ void main() {
             weights[wave] = temp;
         }
     }
-    // the normalized cur in the mat-vec layout
-    [[unroll]] for (uint idx = 0; idx < MAX_ITERS; ++idx) {
-        const uint col = tid + 512*idx;
-        if (col < ncols) {
-            normed4[col/4][col%4] = nc[idx];
-        }
-    }
-    barrier();
-    if (wave == n_stack) {
-        float temp = 0.0f;
-        [[unroll]] for (uint i = 0; i < MAX_STEPS; ++i) {
-            if (i < steps) {
-                temp += dot(normed4[i*64 + lane], qv[i]);
+    if (!MIX_TAIL) {
+        // the normalized cur in the mat-vec layout
+        [[unroll]] for (uint idx = 0; idx < MAX_ITERS; ++idx) {
+            const uint col = tid + 512*idx;
+            if (col < ncols) {
+                normed4[col/4][col%4] = nc[idx];
             }
         }
-        temp = subgroupAdd(temp);
-        if (lane == 0) {
-            weights[wave] = temp;
+        barrier();
+        if (wave == n_stack) {
+            float temp = 0.0f;
+            [[unroll]] for (uint i = 0; i < MAX_STEPS; ++i) {
+                if (i < steps) {
+                    temp += dot(normed4[i*64 + lane], qv[i]);
+                }
+            }
+            temp = subgroupAdd(temp);
+            if (lane == 0) {
+                weights[wave] = temp;
+            }
         }
     }
     barrier();
@@ -190,6 +199,8 @@ void main() {
     }
     barrier();
 
+    float mixed[MAX_ITERS];
+
     // out_prod.comp: the rows in order
     [[unroll]] for (uint idx = 0; idx < MAX_ITERS; ++idx) {
         const uint col = tid + 512*idx;
@@ -197,11 +208,42 @@ void main() {
             float acc = 0.0f;
             [[unroll]] for (uint k = 0; k <= MAX_STACK; ++k) {
                 if (k < n_rows) {
-                    const float a = k < n_stack ? sv[k][idx] : nc[idx];
+                    const float a = MIX_TAIL || k < n_stack ? sv[k][idx] : nc[idx];
                     acc += a * weights[k];
                 }
             }
-            data_d[token*p.nbd2 + col] = acc;
+            if (POST_NORM) {
+                mixed[idx] = acc;
+            } else {
+                data_d[token*p.nbd2 + query*ncols + col] = acc;
+            }
+        }
+    }
+
+    if (POST_NORM) {
+        float sum = 0.0f;
+        [[unroll]] for (uint col = tid, idx = 0; idx < MAX_ITERS; col += 512, ++idx) {
+            float x = 0.0f;
+            if (col < ncols) {
+                x = mixed[idx];
+            }
+            sum += x * x;
+        }
+        sum = subgroupAdd(sum);
+        if (subgroupElect()) {
+            sumsh[wave] = sum;
+        }
+        barrier();
+        sum = 0.0f;
+        for (uint i = lane; i < gl_NumSubgroups; i += gl_SubgroupSize) {
+            sum += sumsh[i];
+        }
+        sum = subgroupAdd(sum);
+        const float post_scale = inversesqrt(sum / float(ncols) + p.post_eps);
+        [[unroll]] for (uint col = tid, idx = 0; idx < MAX_ITERS; col += 512, ++idx) {
+            if (col < ncols) {
+                data_d[token*p.nbd2 + col] = post_scale * mixed[idx] * data_w[col];
+            }
         }
     }
 }

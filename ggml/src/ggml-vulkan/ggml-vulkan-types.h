@@ -608,6 +608,8 @@ static constexpr std::initializer_list<std::array<int, 3>> hc_post_gate_edges {
 // x*clamp(limit/(sqrt(sum_rows(x*x))*s + b), lo, hi): a row L2-norm clip (Inkling 2's qk / relative clip)
 static constexpr std::initializer_list<ggml_op> row_norm_clip_pattern {
     GGML_OP_SQR, GGML_OP_SUM_ROWS, GGML_OP_SQRT, GGML_OP_SCALE, GGML_OP_DIV, GGML_OP_CLAMP, GGML_OP_MUL };
+static constexpr std::initializer_list<ggml_op> row_norm_clip_scaled_pattern {
+    GGML_OP_MUL, GGML_OP_SQR, GGML_OP_SUM_ROWS, GGML_OP_SQRT, GGML_OP_SCALE, GGML_OP_DIV, GGML_OP_CLAMP, GGML_OP_MUL };
 
 static constexpr std::initializer_list<std::array<int, 3>> row_norm_clip_edges {
     { 1, 0, 0 }, // sum_rows->src[0] == sqr
@@ -631,6 +633,17 @@ static constexpr std::initializer_list<std::array<int, 3>> inkling_mix_edges {
     { 6, 0, 5 }, // reshape->src[0]  == soft_max
     { 7, 0, 1 }, // out_prod->src[0] == concat
     { 7, 1, 6 }, // out_prod->src[1] == reshape
+};
+
+static constexpr std::initializer_list<ggml_op> inkling_mix_norm_pattern {
+    GGML_OP_RMS_NORM, GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_SOFT_MAX, GGML_OP_RESHAPE, GGML_OP_OUT_PROD,
+    GGML_OP_RESHAPE, GGML_OP_RMS_NORM, GGML_OP_MUL };
+
+static constexpr std::initializer_list<ggml_op> inkling_mix_tail_pattern {
+    GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_PERMUTE, GGML_OP_CONT, GGML_OP_SOFT_MAX, GGML_OP_PERMUTE, GGML_OP_CONT, GGML_OP_OUT_PROD };
+
+static constexpr std::initializer_list<std::array<int, 3>> inkling_mix_tail_edges {
+    { 1, 0, 0 }, { 2, 0, 1 }, { 3, 0, 2 }, { 4, 0, 3 }, { 5, 0, 4 }, { 6, 0, 5 }, { 7, 1, 6 },
 };
 
 // (cur - tanh(f)*cur) + tanh(g)*msg: Inkling 2's loop controller, with the f and g matmuls and msg made beforehand
@@ -1052,6 +1065,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_control_mix_f32;
     vk_pipeline pipeline_control_projection[2][2];
     vk_pipeline pipeline_inkling_mix_f32;
+    vk_pipeline pipeline_inkling_mix_tail_f32;
+    vk_pipeline pipeline_inkling_mix_norm_f32;
     vk_pipeline pipeline_conv_step_f32;
     vk_pipeline pipeline_conv_prefill_f32;
     vk_pipeline pipeline_top_k_mask_f16;
