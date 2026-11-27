@@ -75,6 +75,7 @@ typedef struct VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT {
 #include <memory>
 #include <limits>
 #include <map>
+#include <optional>
 #include <set>
 #include <unordered_map>
 #include <shared_mutex>
@@ -1431,6 +1432,9 @@ struct ggml_backend_vk_context {
     vk_semaphore stage_use_sem {};
     std::vector<vk_buffer> stage_slots;
     std::vector<uint64_t> stage_slot_used;
+    std::vector<int> stage_nodes;
+    size_t stage_size = 0;
+    bool stage_blocks_cache = false;
     const ggml_tensor * stage_src = nullptr;
     vk_buffer stage_buf;
 
@@ -1454,7 +1458,7 @@ struct ggml_backend_vk_context {
         std::map<std::pair<ggml_backend_vk_buffer_context *, uint64_t>, uint32_t> resident; // mirror page -> page
         bool refill = false;
         bool initialized = false;
-        std::map<std::pair<const ggml_tensor *, int32_t>, float> score;                     // (weight, expert) -> recent picks
+        std::map<const ggml_tensor *, std::vector<std::optional<float>>> score;              // weight -> recent picks per expert
         vk_buffer readback;
         std::vector<std::pair<const ggml_tensor *, uint32_t>> pending;                     // weight, readback slot
         std::vector<uint32_t> pending_n;                                                    // ids per readback slot

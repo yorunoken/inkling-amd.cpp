@@ -16740,11 +16740,12 @@ static void ggml_vk_ec_update(ggml_backend_vk_context * ctx) {
     static const bool stats = getenv("GGML_VK_EXPERT_CACHE_STATS") != nullptr;
     const int32_t * ids = (const int32_t *) ec.readback->ptr;
     for (const auto & [w, slot] : ec.pending) {
+        auto & scores = ec.score.try_emplace(w, w->ne[2]).first->second;
         auto * bc = (ggml_backend_vk_buffer_context *) w->buffer->context;
         for (uint32_t k = 0; k < ec.pending_n[slot]; k++) {
             const int32_t e = ids[slot * 64 + k];
             if (e >= 0 && e < w->ne[2]) {
-                ec.score[{ w, e }] += 1.0f;
+                scores[e] = scores[e].value_or(0.0f) + 1.0f;
                 if (stats) {
                     const size_t off = vk_tensor_offset(w) + w->view_offs + (size_t) e * w->nb[2] + w->nb[2] / 2;
                     ec.stat_hits += ec.resident.count({ bc, off / ec.page_size });
@@ -16797,9 +16798,13 @@ static void ggml_vk_ec_update(ggml_backend_vk_context * ctx) {
 
     const size_t P = ec.page_size;
     std::vector<std::pair<float, std::pair<const ggml_tensor *, int32_t>>> units;
-    for (auto & [k, v] : ec.score) {
-        units.push_back({ v, k });
-        v *= decay;
+    for (auto & [w, scores] : ec.score) {
+        for (int32_t e = 0; e < (int32_t) scores.size(); ++e) {
+            if (auto & score = scores[e]) {
+                units.push_back({ *score, { w, e } });
+                *score *= decay;
+            }
+        }
     }
     std::sort(units.begin(), units.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
 
@@ -16930,17 +16935,36 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     ctx->do_add_rms_partials = false;
     ctx->do_add_rms_partials_offset_calculation = false;
 
-    {
-        const auto t0 = std::chrono::steady_clock::now();
-        bool staging = false;
-        for (int i = 0; i < cgraph->n_nodes && !ctx->stage_slots.empty(); i++) {
-            staging |= ggml_vk_stage_node(ctx, cgraph, i);
-        }
-        ggml_vk_ec_prepare(ctx, cgraph, staging);
-        ggml_vk_ec_update(ctx);
-        ctx->ec.stat_us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+    int last_node = cgraph->n_nodes - 1;
+
+    // If the last op in the cgraph isn't backend GPU, the command buffer doesn't get closed properly
+    while (last_node > 0 && (ggml_vk_is_empty(cgraph->nodes[last_node]) || ((cgraph->nodes[last_node]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0))) {
+        last_node -= 1;
     }
-    if (!ctx->ec.failed) {
+
+    const bool cache_plan = cgraph->uid != 0;
+    const bool reuse_plan = cache_plan && ctx->graph_plan_uid == cgraph->uid;
+    const auto cache_start = std::chrono::steady_clock::now();
+    if (!reuse_plan) {
+        ctx->stage_nodes.clear();
+        ctx->stage_size = 0;
+        ctx->stage_blocks_cache = false;
+        for (int i = 0; i < cgraph->n_nodes && !ctx->stage_slots.empty(); ++i) {
+            if (ggml_vk_stage_node(ctx, cgraph, i)) {
+                ctx->stage_blocks_cache = true;
+                const ggml_tensor * node = cgraph->nodes[i];
+                if (i < last_node && (node->flags & GGML_TENSOR_FLAG_COMPUTE) && !ggml_is_empty(node)) {
+                    ctx->stage_nodes.push_back(i);
+                    ctx->stage_size = std::max(ctx->stage_size, ggml_nbytes(node->src[0]));
+                }
+            }
+        }
+    }
+
+    ggml_vk_ec_prepare(ctx, cgraph, ctx->stage_blocks_cache);
+    ggml_vk_ec_update(ctx);
+    ctx->ec.stat_us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - cache_start).count();
+    if (!reuse_plan && !ctx->ec.failed) {
         for (int i = 0; i < cgraph->n_nodes; i++) {
             const ggml_tensor * node = cgraph->nodes[i];
             if (node->op == GGML_OP_MUL_MAT_ID && node->src[0]->buffer &&
@@ -16948,13 +16972,6 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ggml_vk_ec_init(ctx, (ggml_backend_vk_buffer_context *) node->src[0]->buffer->context);
             }
         }
-    }
-
-    int last_node = cgraph->n_nodes - 1;
-
-    // If the last op in the cgraph isn't backend GPU, the command buffer doesn't get closed properly
-    while (last_node > 0 && (ggml_vk_is_empty(cgraph->nodes[last_node]) || ((cgraph->nodes[last_node]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0))) {
-        last_node -= 1;
     }
 
     // Reserve tensor context space for all nodes
@@ -17064,8 +17081,6 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         submit_count++;
     };
 
-    const bool cache_plan = cgraph->uid != 0;
-    const bool reuse_plan = cache_plan && ctx->graph_plan_uid == cgraph->uid;
     if (!reuse_plan) {
         ctx->graph_plan_uid = 0;
         if (cache_plan) {
@@ -17075,30 +17090,21 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
 
     // Big MUL_MAT_ID ops read their whole weight, so copy system memory weights to VRAM slots on the transfer queue.
     // The copy for op j+slots waits until op j is done with the slot, so copies overlap the compute of earlier layers.
-    std::vector<int> stage_nodes;
-    std::vector<uint64_t> stage_ready;
+    const auto & stage_nodes = ctx->stage_nodes;
+    std::vector<uint64_t> stage_ready(stage_nodes.size());
     size_t stage_next = 0;
     const size_t stage_n_slots = ctx->stage_slots.size();
     if (stage_n_slots > 0) {
-        size_t stage_size = 0;
-        for (int i = 0; i < last_node; i++) {
-            const ggml_tensor * node = cgraph->nodes[i];
-            if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) && !ggml_is_empty(node) && ggml_vk_stage_node(ctx, cgraph, i)) {
-                stage_nodes.push_back(i);
-                stage_size = std::max(stage_size, ggml_nbytes(node->src[0]));
-            }
-        }
-        stage_ready.resize(stage_nodes.size());
         for (size_t s = 0; s < stage_n_slots && !stage_nodes.empty(); s++) {
             vk_buffer & slot = ctx->stage_slots[s];
-            if (slot == nullptr || slot->size < stage_size) {
+            if (slot == nullptr || slot->size < ctx->stage_size) {
                 if (ctx->stage_slot_used[s]) {
                     vk::SemaphoreWaitInfo wi{ {}, 1, &ctx->stage_use_sem.s, &ctx->stage_slot_used[s] };
                     VK_CHECK(ctx->device->device.waitSemaphores(wi, UINT64_MAX), "stage slot waitSemaphores", ctx->device);
                 }
                 ggml_vk_ec_drop_buf(ctx, slot);
                 ggml_vk_destroy_buffer(slot);
-                slot = ggml_vk_create_buffer_device(ctx->device, stage_size);
+                slot = ggml_vk_create_buffer_device(ctx->device, ctx->stage_size);
                 ggml_vk_ec_add_buf(ctx, slot, 1);
             }
         }
