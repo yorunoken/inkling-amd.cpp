@@ -645,6 +645,18 @@ static constexpr std::initializer_list<std::array<int, 3>> control_mix_edges {
     { 5, 1, 4 }, // add->src[1]   == mul_g
 };
 
+static constexpr std::initializer_list<ggml_op> control_down_pattern { GGML_OP_CONCAT, GGML_OP_MUL_MAT };
+static constexpr std::initializer_list<ggml_op> control_projection_pattern {
+    GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_SUB, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
+
+static constexpr std::initializer_list<std::array<int, 3>> control_mix_edges {
+    { 1, 0, 0 }, // mul_f->src[0] == tanh(f) (mul_f->src[1] is cur)
+    { 2, 1, 1 }, // sub->src[1]   == mul_f   (sub->src[0] is cur)
+    { 4, 0, 3 }, // mul_g->src[0] == tanh(g) (mul_g->src[1] is msg)
+    { 5, 0, 2 }, // add->src[0]   == sub
+    { 5, 1, 4 }, // add->src[1]   == mul_g
+};
+
 static constexpr std::initializer_list<std::array<int, 3>> topk_moe_early_softmax_norm_edges {
     { 1, 0, 0 }, // reshape->src[0]  == softmax
     { 2, 0, 0 }, // argsort->src[0]  == softmax
@@ -1047,6 +1059,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_dsv4_hc_post_nocomb_f32;
     vk_pipeline pipeline_row_norm_clip_f32;
     vk_pipeline pipeline_control_mix_f32;
+    vk_pipeline pipeline_control_projection[2][2];
     vk_pipeline pipeline_inkling_mix_f32;
     vk_pipeline pipeline_conv_step_f32;
     vk_pipeline pipeline_conv_prefill_f32;
@@ -1395,6 +1408,7 @@ struct vk_graph_node_plan {
     bool fused_hc_post_gate {};
     bool fused_row_norm_clip {};
     bool fused_control_mix {};
+    bool fused_control_projection {};
     bool fused_situ_epilogue {};
     bool fused_inkling_mix {};
     bool fused_conv_step {};

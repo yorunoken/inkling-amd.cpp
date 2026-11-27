@@ -1,0 +1,122 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const bool MIX = false;
+
+layout(binding = 0) readonly buffer A { f16vec2 data_a[]; };
+layout(binding = 1) readonly buffer F { f16vec2 data_f[]; };
+layout(binding = 2) readonly buffer B { float data_b[]; };
+layout(binding = 3) readonly buffer C { float data_c[]; };
+layout(binding = 4) readonly buffer Cur { float data_cur[]; };
+layout(binding = 5) readonly buffer Msg { float data_msg[]; };
+layout(binding = 6) writeonly buffer D { float data_d[]; };
+
+layout(push_constant) uniform Parameter {
+    uint width;
+    uint tokens;
+    uint inner;
+    uint split_k;
+    uint chunk_k;
+    uint cur_stride;
+    uint msg_stride;
+} p;
+
+shared f16vec2 b_tile[128];
+shared ACC_TYPE g_tile[256];
+shared ACC_TYPE f_tile[MIX ? 256 : 1];
+
+float op_tanh(float x) {
+    return 1.0f - 2.0f / (exp(2.0f*x) + 1.0f);
+}
+
+void main() {
+    const uint lane = gl_LocalInvocationIndex;
+    const uint row = 16 * gl_WorkGroupID.x;
+    const uint token = 16 * gl_WorkGroupID.y;
+    const uint half_k = p.inner / 2;
+    float result[4] = { 0, 0, 0, 0 };
+
+    for (uint split = 0; split < p.split_k; ++split) {
+        coopmat<ACC_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> g =
+            coopmat<ACC_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+        coopmat<ACC_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> f = g;
+
+        for (uint k = split*p.chunk_k; k < min(p.inner, (split + 1)*p.chunk_k); k += 16) {
+            [[unroll]] for (uint t = lane; t < 128; t += 64) {
+                const uint tok = token + t/8;
+                const uint kk = k + 2*(t % 8);
+                vec2 b = vec2(0.0);
+                if (tok < p.tokens) {
+                    if (MIX) {
+                        b = vec2(data_b[tok*p.inner + kk], data_b[tok*p.inner + kk + 1]);
+                    } else {
+                        const uint x = kk % half_k;
+                        const uint ib = tok*p.cur_stride + x;
+                        const uint ic = tok*p.msg_stride + x;
+                        b = kk < half_k ? vec2(data_b[ib], data_b[ib + 1]) : vec2(data_c[ic], data_c[ic + 1]);
+                    }
+                }
+                b_tile[t] = f16vec2(b);
+            }
+            barrier();
+
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+            coopMatLoad(a, data_a, (row*p.inner + k)/2, p.inner/2, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b, b_tile, 0, 8, gl_CooperativeMatrixLayoutColumnMajor);
+            g = coopMatMulAdd(a, b, g);
+            if (MIX) {
+                coopMatLoad(a, data_f, (row*p.inner + k)/2, p.inner/2, gl_CooperativeMatrixLayoutRowMajor);
+                f = coopMatMulAdd(a, b, f);
+            }
+            barrier();
+        }
+#ifdef ACC_F16
+        [[unroll]] for (uint j = 0; j < g.length(); ++j) {
+            const float16_t bound = float16_t(65504.0);
+            g[j] = clamp(g[j], -bound, bound);
+            if (MIX) {
+                f[j] = clamp(f[j], -bound, bound);
+            }
+        }
+#endif
+        coopMatStore(g, g_tile, 0, 16, gl_CooperativeMatrixLayoutColumnMajor);
+        if (MIX) {
+            coopMatStore(f, f_tile, 0, 16, gl_CooperativeMatrixLayoutColumnMajor);
+        }
+        barrier();
+
+        [[unroll]] for (uint i = 0; i < 4; ++i) {
+            const uint t = lane + i*64;
+            if (MIX) {
+                const uint tok = token + t/16;
+                if (tok < p.tokens) {
+                    const uint idx = tok*p.width + row + t%16;
+                    const uint channel = row + t%16;
+                    const float cur = data_cur[tok*p.cur_stride + channel];
+                    const float kept = cur - op_tanh(float(f_tile[t]))*cur;
+                    data_d[idx] = kept + op_tanh(float(g_tile[t]))*data_msg[tok*p.msg_stride + channel];
+                }
+            } else {
+                result[i] = p.split_k == 1 ? float(g_tile[t]) : result[i] + float(g_tile[t]);
+            }
+        }
+        barrier();
+    }
+
+    if (!MIX) {
+        [[unroll]] for (uint i = 0; i < 4; ++i) {
+            const uint t = lane + i*64;
+            const uint tok = token + t/16;
+            if (tok < p.tokens) {
+                data_d[tok*p.width + row + t%16] = result[i];
+            }
+        }
+    }
+}

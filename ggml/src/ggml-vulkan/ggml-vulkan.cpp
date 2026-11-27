@@ -4173,6 +4173,21 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_conv_step_f32, "conv_step_f32", conv_step_f32_len, conv_step_f32_data, "main", 7, sizeof(vk_op_conv_step_push_constants), {256, 1, 1}, {1}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_conv_prefill_f32, "conv_prefill_f32", conv_step_f32_len, conv_step_f32_data, "main", 7, sizeof(vk_op_conv_step_push_constants), {256, 8, 1}, {8}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_control_mix_f32, "control_mix_f32", control_mix_f32_len, control_mix_f32_data, "main", 5, sizeof(vk_op_control_mix_push_constants), {512, 1, 1}, {}, 1);
+#if defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
+    if (device->architecture == AMD_RDNA4 && device->coopmat_support_16x16x16_f32acc &&
+        (device->subgroup_size == 64 || (device->subgroup_size_control && device->subgroup_max_size >= 64))) {
+        for (uint32_t mix = 0; mix < 2; ++mix) {
+            ggml_vk_create_pipeline(device, device->pipeline_control_projection[mix][0], "control_projection_f32",
+                control_projection_f32_cm1_len, control_projection_f32_cm1_data, "main", 7, 7 * sizeof(uint32_t),
+                {16, 16, 1}, {mix}, 1, false, true, device->subgroup_size_control ? 64 : 0);
+            if (device->coopmat_support_16x16x16_f16acc) {
+                ggml_vk_create_pipeline(device, device->pipeline_control_projection[mix][1], "control_projection_f16acc",
+                    control_projection_f16acc_cm1_len, control_projection_f16acc_cm1_data, "main", 7, 7 * sizeof(uint32_t),
+                    {16, 16, 1}, {mix}, 1, false, true, device->subgroup_size_control ? 64 : 0);
+            }
+        }
+    }
+#endif
     ggml_vk_create_pipeline(device, device->pipeline_row_norm_clip_f32, "row_norm_clip_f32", row_norm_clip_f32_len, row_norm_clip_f32_data, "main", 3, sizeof(vk_op_row_norm_clip_push_constants), {1, 1, 1}, { 64 }, 1);
 
     const uint32_t top_k_mask_wg = std::min({256u, device->properties.limits.maxComputeWorkGroupInvocations, device->properties.limits.maxComputeWorkGroupSize[0]});
@@ -8435,6 +8450,40 @@ static void ggml_vk_control_mix(ggml_backend_vk_context * ctx, vk_context& subct
         { ggml_vk_tensor_subbuffer(ctx, f, true), ggml_vk_tensor_subbuffer(ctx, g, true), ggml_vk_tensor_subbuffer(ctx, cur, true),
           ggml_vk_tensor_subbuffer(ctx, msg, true), ggml_vk_tensor_subbuffer(ctx, dst, true) },
         pc, { (uint32_t) dst->ne[0], (uint32_t) dst->ne[1], 1 });
+}
+
+static void ggml_vk_control_projection(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_cgraph * cgraph, int i) {
+    const auto * first = cgraph->nodes[i];
+    const bool mix = first->op == GGML_OP_MUL_MAT;
+    const auto * projection = cgraph->nodes[i + (mix ? 0 : 1)];
+    const auto * a = projection->src[0];
+    const auto * f = mix ? cgraph->nodes[i + 1]->src[0] : a;
+    const auto * b = mix ? projection->src[1] : first->src[0];
+    const auto * c = mix ? b : first->src[1];
+    const auto * cur = mix ? cgraph->nodes[i + 3]->src[1] : b;
+    const auto * msg = mix ? cgraph->nodes[i + 6]->src[1] : c;
+    auto * dst = cgraph->nodes[i + (mix ? 7 : 1)];
+    const uint32_t m = dst->ne[0], n = dst->ne[1], k = a->ne[0];
+    const ggml_prec prec = ggml_prec_get_acc(projection);
+    const bool f16acc = ggml_vk_get_mul_mat_mat_f16acc(ctx, GGML_TYPE_F16, GGML_TYPE_F32, prec);
+    uint32_t splits = 1;
+    if (!mix) {
+        const auto * map = ggml_vk_get_mul_mat_mat_pipeline_map(ctx, GGML_TYPE_F16, GGML_TYPE_F32, prec);
+        const uint32_t alignment = ggml_vk_guess_matmul_pipeline_align_map(ctx, *map, m, n, false);
+        const auto normal = ggml_vk_guess_matmul_pipeline_map(ctx, *map, m, n, k % alignment == 0, false);
+        const bool narrow = map->back().narrow_n_max != 0 && n <= map->back().narrow_n_max;
+        splits = ggml_vk_guess_split_k(ctx, m, n, k, false, normal, narrow);
+    }
+    const uint32_t chunk = splits > 1 ? GGML_PAD(CEIL_DIV(k, splits), 256) : k;
+    const std::array<uint32_t, 7> pc = { m, n, k, splits, chunk, ggml_vk_nb_elem(cur, 1), ggml_vk_nb_elem(msg, 1) };
+    vk_pipeline pipeline = ctx->device->pipeline_control_projection[mix][f16acc];
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+        { ggml_vk_tensor_subbuffer(ctx, a, true), ggml_vk_tensor_subbuffer(ctx, f, true),
+          ggml_vk_tensor_subbuffer(ctx, b, true), ggml_vk_tensor_subbuffer(ctx, c, true),
+          ggml_vk_tensor_subbuffer(ctx, cur, true), ggml_vk_tensor_subbuffer(ctx, msg, true),
+          ggml_vk_tensor_subbuffer(ctx, dst, true) },
+        pc, { m, n, 1 });
 }
 
 // the fused ROW_NORM_CLIP: nodes[i] is the SQR, nodes[i + 6] the MUL that is written
@@ -14050,6 +14099,10 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_CONCAT:
+        if (ctx->node_plan.fused_control_projection) {
+            ggml_vk_control_projection(ctx, compute_ctx, cgraph, node_idx);
+            break;
+        }
         if (ctx->node_plan.fused_conv_step) {
             ggml_vk_conv_step(ctx, compute_ctx, cgraph, node_idx);
             break;
@@ -14354,6 +14407,10 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_MUL_MAT:
+        if (ctx->node_plan.fused_control_projection) {
+            ggml_vk_control_projection(ctx, compute_ctx, cgraph, node_idx);
+            break;
+        }
         ggml_vk_mul_mat(ctx, compute_ctx, cgraph, node_idx);
 
         break;
@@ -15497,6 +15554,87 @@ static bool ggml_vk_can_fuse_situ_epilogue(ggml_backend_vk_context * ctx, const 
     return 1152 % pipeline->wg_denoms[0] == 0;
 }
 
+static int ggml_vk_match_control_projection(const struct ggml_cgraph * graph, int i) {
+    static const bool enable_down = getenv("GGML_VK_CONTROL_DOWN") != nullptr;
+    static const bool enable_mix = getenv("GGML_VK_CONTROL_PROJECTION") != nullptr;
+    const auto * first = graph->nodes[i];
+    const bool mix = first->op == GGML_OP_MUL_MAT;
+    if (!mix && first->op != GGML_OP_CONCAT) {
+        return 0;
+    }
+    if (mix) {
+        if (!enable_mix || !ggml_can_fuse_subgraph(graph, i, control_projection_pattern, { i + 7 }) ||
+            !ggml_check_edges(graph, i + 2, control_mix_edges) || !ggml_vk_can_fuse_control_mix(graph, i + 2)) {
+            return 0;
+        }
+        const auto * forget = graph->nodes[i + 1];
+        const auto * cur = graph->nodes[i + 3]->src[1];
+        const auto * msg = graph->nodes[i + 6]->src[1];
+        if (forget->src[1] != first->src[1] || graph->nodes[i + 2]->src[0] != forget ||
+            graph->nodes[i + 5]->src[0] != first || forget->src[0]->type != GGML_TYPE_F16 ||
+            !ggml_are_same_shape(first->src[0], forget->src[0]) || !ggml_is_contiguous(forget->src[0]) ||
+            !ggml_is_contiguous(graph->nodes[i + 7]) || ggml_prec_get_acc(forget) != ggml_prec_get_acc(first) ||
+            cur->nb[1] % sizeof(float) != 0 || msg->nb[1] % sizeof(float) != 0) {
+            return 0;
+        }
+    } else {
+        if (!enable_down || !ggml_can_fuse_subgraph(graph, i, control_down_pattern, { i + 1 }) ||
+            graph->nodes[i + 1]->src[1] != first || ggml_get_op_params_i32(first, 0) != 0) {
+            return 0;
+        }
+        const auto * b = first->src[0];
+        const auto * c = first->src[1];
+        if (b->type != GGML_TYPE_F32 || c->type != GGML_TYPE_F32 || !ggml_are_same_shape(b, c) ||
+            !ggml_is_contiguous_rows(b) || !ggml_is_contiguous_rows(c) ||
+            b->nb[1] % sizeof(float) || c->nb[1] % sizeof(float) || b->ne[0]*2 != first->ne[0]) {
+            return 0;
+        }
+    }
+    const auto * projection = graph->nodes[i + (mix ? 0 : 1)];
+    const auto * w = projection->src[0];
+    const auto * b = projection->src[1];
+    if (w->type != GGML_TYPE_F16 || b->type != GGML_TYPE_F32 || w->ne[0] != (mix ? 64 : 4608) ||
+        w->ne[1] != (mix ? 2304 : 64) || ggml_nrows(w) != w->ne[1] ||
+        b->ne[1] < 64 || b->ne[1] > 4096 || ggml_nrows(b) != b->ne[1] ||
+        !ggml_is_contiguous(w) || !ggml_is_contiguous(b) || !ggml_is_contiguous(projection)) {
+        return 0;
+    }
+    return mix ? control_projection_pattern.size() : control_down_pattern.size();
+}
+
+static bool ggml_vk_can_fuse_control_projection(ggml_backend_vk_context * ctx, const ggml_cgraph * graph, int i, int length) {
+    if (length == 0) {
+        return false;
+    }
+    const bool mix = length > 2;
+    const auto * first = graph->nodes[i];
+    const auto * p = graph->nodes[i + (mix ? 0 : 1)];
+    const bool f16acc = ggml_vk_get_mul_mat_mat_f16acc(ctx, GGML_TYPE_F16, GGML_TYPE_F32, ggml_prec_get_acc(p));
+    if (!ctx->device->pipeline_control_projection[mix][f16acc] ||
+        !ggml_vk_get_mul_mat_mat_pipeline_map(ctx, GGML_TYPE_F16, GGML_TYPE_F32, ggml_prec_get_acc(p)) ||
+        get_misalign_bytes(ctx, p->src[0]) || get_misalign_bytes(ctx, graph->nodes[i + length - 1])) {
+        return false;
+    }
+    if (mix) {
+        return !get_misalign_bytes(ctx, p->src[1]) && !get_misalign_bytes(ctx, graph->nodes[i + 1]->src[0]) &&
+            !get_misalign_bytes(ctx, graph->nodes[i + 3]->src[1]) && !get_misalign_bytes(ctx, graph->nodes[i + 6]->src[1]);
+    }
+    return !get_misalign_bytes(ctx, first->src[0]) && !get_misalign_bytes(ctx, first->src[1]);
+}
+
+static bool ggml_vk_can_fuse_hc_post_gate(const struct ggml_cgraph * cgraph, int node_idx) {
+    const ggml_tensor * scale_in  = cgraph->nodes[node_idx];
+    const ggml_tensor * sigmoid   = cgraph->nodes[node_idx + 1];
+    const ggml_tensor * scale_out = cgraph->nodes[node_idx + 2];
+
+    // the shader folds scale -> sigmoid -> scale; a bias on either scale is not handled
+    return ggml_get_unary_op(sigmoid) == GGML_UNARY_OP_SIGMOID &&
+           ggml_get_op_params_f32(scale_in, 1) == 0.0f &&
+           ggml_get_op_params_f32(scale_out, 1) == 0.0f &&
+           scale_in->src[0]->type == GGML_TYPE_F32 &&
+           ggml_are_same_shape(scale_in->src[0], scale_out);
+}
+
 bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx, std::initializer_list<enum ggml_op> ops) {
     if (ops.size() == 2 && ops.begin()[0] == GGML_OP_UNARY && ops.begin()[1] == GGML_OP_MUL) {
         return ggml_vk_can_fuse_unary_mul_pair(cgraph, node_idx);
@@ -16210,6 +16348,7 @@ static vk_graph_node_plan ggml_vk_plan_node(ggml_backend_vk_context * ctx, const
 
     if (!ctx->device->disable_fusion) {
         uint32_t num_adds = ggml_vk_fuse_multi_add(ctx, cgraph, i);
+        const int control = ggml_vk_match_control_projection(cgraph, i);
         const vk_conv_step_match conv_step = (cgraph->nodes[i]->op == GGML_OP_OUT_PROD || cgraph->nodes[i]->op == GGML_OP_CONCAT) ?
             ggml_vk_match_conv_step(cgraph, i) : vk_conv_step_match{};
         if (ggml_vk_can_fuse_situ_epilogue(ctx, cgraph, i)) {
@@ -16217,6 +16356,11 @@ static vk_graph_node_plan ggml_vk_plan_node(ggml_backend_vk_context * ctx, const
             plan.fused_situ_epilogue = true;
             plan.fusion_name = "SITU_EPILOGUE";
             std::fill_n(op_srcs_fused_elementwise, 4, false);
+        } else if (ggml_vk_can_fuse_control_projection(ctx, cgraph, i, control)) {
+            plan.num_additional_fused_ops = control - 1;
+            plan.fused_control_projection = true;
+            plan.fusion_name = control > 2 ? "CONTROL_PROJECTION" : "CONTROL_DOWN";
+            std::fill_n(op_srcs_fused_elementwise, control, false);
         } else if (ggml_vk_can_fuse_conv_step(cgraph, i, conv_step)) {
             plan.num_additional_fused_ops = conv_step.n - 1;
             plan.fused_conv_step = true;
@@ -17617,7 +17761,10 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
     std::vector<bool> in_fusion_range(graph->n_nodes, false);
     for (int s = 0; s < graph->n_nodes; ++s) {
         const ggml_op op = graph->nodes[s]->op;
-        int length = ggml_vk_match_situ_epilogue(graph, s) ? 4 : 0;
+        int length = ggml_vk_match_control_projection(graph, s);
+        if (!length && ggml_vk_match_situ_epilogue(graph, s)) {
+            length = 4;
+        }
         if (!length && (op == GGML_OP_OUT_PROD || op == GGML_OP_CONCAT)) {
             const vk_conv_step_match m = ggml_vk_match_conv_step(graph, s);
             if (m.n && graph->nodes[m.concat]->ne[2] == 1) {

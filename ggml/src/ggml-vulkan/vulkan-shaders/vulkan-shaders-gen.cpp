@@ -1092,6 +1092,10 @@ void process_shaders() {
     string_to_spv("dsv4_hc_post_f32", "dsv4_hc_post.comp", {});
     string_to_spv("row_norm_clip_f32", "row_norm_clip.comp", {});
     string_to_spv("control_mix_f32", "control_mix.comp", {});
+#if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
+    string_to_spv("control_projection_f32", "control_projection.comp", {{"ACC_TYPE", "float"}}, true, true);
+    string_to_spv("control_projection_f16acc", "control_projection.comp", {{"ACC_TYPE", "float16_t"}, {"ACC_F16", "1"}}, true, true);
+#endif
     string_to_spv("inkling_mix_f32", "inkling_mix.comp", {});
     string_to_spv("conv_step_f32", "conv_step.comp", {});
     string_to_spv("top_k_mask_f16", "top_k_mask.comp", {{"MASK_TYPE", "uint16_t"}});
