@@ -286,6 +286,34 @@ size_t ggml_vk_descriptor_offset(size_t tensor_offset, size_t alignment, size_t 
 uint32_t ggml_vk_concat_unit_size(ggml_type type);
 bool ggml_vk_concat_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
 
+inline uint64_t ggml_vk_record_bytes(uint64_t digest, const void * data, size_t size) {
+    const auto * bytes = static_cast<const uint8_t *>(data);
+    for (size_t i = 0; i < size; ++i) {
+        digest = (digest ^ bytes[i]) * UINT64_C(1099511628211);
+    }
+    return digest;
+}
+
+inline void ggml_vk_replay_bytes(vk_context & ctx, const void * data, size_t size) {
+    const auto * bytes = static_cast<const uint8_t *>(data);
+    ctx->replay_commands.insert(ctx->replay_commands.end(), bytes, bytes + size);
+}
+
+template <typename... Args>
+inline void ggml_vk_record(vk_context & ctx, const char * kind, const Args &... args) {
+    if (ctx->record_compare) {
+        uint64_t digest = UINT64_C(14695981039346656037);
+        ((digest = ggml_vk_record_bytes(digest, &args, sizeof(args))), ...);
+        ctx->record_compare->push_back({kind, digest});
+    }
+    if (ctx->replay_owner) {
+        const size_t size = (0 + ... + sizeof(args));
+        ggml_vk_replay_bytes(ctx, &kind, sizeof(kind));
+        ggml_vk_replay_bytes(ctx, &size, sizeof(size));
+        (ggml_vk_replay_bytes(ctx, &args, sizeof(args)), ...);
+    }
+}
+
 template <typename T>
 inline void ggml_vk_dispatch_pipeline(ggml_backend_vk_context* ctx, vk_context& subctx, vk_pipeline& pipeline, std::initializer_list<vk::DescriptorBufferInfo> const& descriptor_buffer_infos, const T &push_constants, std::array<uint32_t, 3> elements) {
     const uint32_t wg0 = CEIL_DIV(elements[0], pipeline->wg_denoms[0]);
@@ -330,9 +358,27 @@ inline void ggml_vk_dispatch_pipeline(ggml_backend_vk_context* ctx, vk_context& 
         }
     }
     if (!same) {
+        subctx->replay_descriptors_current = false;
         vk::WriteDescriptorSet write_descriptor_set{ descriptor_set, 0, 0, pipeline->parameter_count, vk::DescriptorType::eStorageBuffer, nullptr, descriptor_buffer_infos.begin() };
         ctx->device->device.updateDescriptorSets({ write_descriptor_set }, {});
         bindings.assign(descriptor_buffer_infos.begin(), descriptor_buffer_infos.end());
+    }
+
+    if (subctx->record_compare || subctx->replay_owner) {
+        ggml_vk_record(subctx, "pipeline", static_cast<VkPipeline>(pipeline->pipeline), wg0, wg1, wg2);
+        const auto pc_size = push_constant_size(push_constants);
+        ggml_vk_record(subctx, "push constants", pc_size);
+        if (subctx->record_compare) {
+            ggml_vk_record(subctx, "push constant digest",
+                ggml_vk_record_bytes(UINT64_C(14695981039346656037), push_constant_data(push_constants), pc_size));
+        }
+        if (subctx->replay_owner) {
+            ggml_vk_replay_bytes(subctx, push_constant_data(push_constants), pc_size);
+        }
+        for (const auto & info : descriptor_buffer_infos) {
+            ggml_vk_record(subctx, "binding", static_cast<VkBuffer>(info.buffer), info.offset, info.range);
+        }
+        ggml_vk_record(subctx, "descriptor set", static_cast<VkDescriptorSet>(descriptor_set), destroy_count);
     }
 
     subctx->s->buffer->buf.pushConstants(pipeline->layout, vk::ShaderStageFlagBits::eCompute, 0, push_constant_size(push_constants), push_constant_data(push_constants));

@@ -901,6 +901,30 @@ static vk_command_buffer* ggml_vk_create_cmd_buffer(vk_device& device, vk_comman
     return &p.cmd_buffers[p.cmd_buffers.size()-1];
 }
 
+// The prototype still records a fresh buffer. Submit the previous one only when the exact
+// recording and live descriptors agree; fences and semaphores come from the new submit.
+static void ggml_vk_replay_compare(vk_context & ctx) {
+    auto * owner = ctx->replay_owner;
+    ctx->replay_owner = nullptr;
+    const size_t index = owner->replay_current.size();
+    auto & batch = owner->replay_current.emplace_back();
+    if (!ctx->replay_tracked || ctx->seqs.size() != 1 || ctx->seqs.front().size() != 1 ||
+        !ctx->in_memcpys.empty() || !ctx->out_memcpys.empty() || !ctx->memsets.empty()) {
+        return;
+    }
+    auto & submit = ctx->seqs.front().front();
+    batch.buffer = submit.buffer;
+    batch.commands = std::move(ctx->replay_commands);
+    ++owner->replay_recorded;
+    if (owner->replay_same_graph && ctx->replay_descriptors_current && index < owner->replay_previous.size()) {
+        const auto & prior = owner->replay_previous[index];
+        if (prior.buffer && prior.commands == batch.commands) {
+            submit.buffer = prior.buffer;
+            ++owner->replay_used;
+        }
+    }
+}
+
 void ggml_vk_submit(vk_context& ctx, vk::Fence fence) {
     if (ctx->seqs.empty()) {
         if (fence) {
@@ -909,6 +933,24 @@ void ggml_vk_submit(vk_context& ctx, vk::Fence fence) {
         return;
     }
     VK_LOG_DEBUG("ggml_vk_submit(" << ctx << ", " << fence << ")");
+
+    if (ctx->replay_owner) {
+        ggml_vk_replay_compare(ctx);
+    }
+    if (ctx->record_compare) {
+        ggml_vk_record(ctx, "submit", static_cast<VkFence>(fence), ctx->seqs.size());
+        for (const auto & sequence : ctx->seqs) {
+            for (const auto & s : sequence) {
+                for (const auto & wait : s.wait_semaphores) {
+                    ggml_vk_record(ctx, "wait semaphore", static_cast<VkSemaphore>(wait.s), wait.value);
+                }
+                for (const auto & signal : s.signal_semaphores) {
+                    ggml_vk_record(ctx, "signal semaphore", static_cast<VkSemaphore>(signal.s), signal.value);
+                }
+            }
+        }
+        ctx->record_compare = nullptr;
+    }
 
     std::vector<std::vector<uint64_t>> tl_wait_vals;
     std::vector<std::vector<uint64_t>> tl_signal_vals;
@@ -1153,6 +1195,8 @@ vk_subbuffer ggml_vk_subbuffer(const ggml_backend_vk_context* ctx, const vk_buff
 void ggml_vk_sync_buffers(ggml_backend_vk_context* ctx, vk_context& subctx) {
     VK_LOG_DEBUG("ggml_vk_sync_buffers()");
 
+    ggml_vk_record(subctx, "barrier");
+
     const bool transfer_queue = subctx->p->q->transfer_only;
 
     if (ctx) {
@@ -1175,6 +1219,7 @@ void ggml_vk_sync_buffers(ggml_backend_vk_context* ctx, vk_context& subctx) {
 static void ggml_vk_reset_event(vk_context& ctx, vk::Event& event) {
     VK_LOG_DEBUG("ggml_vk_set_event()");
 
+    ctx->replay_tracked = false;
     ctx->s->buffer->buf.resetEvent(
         event,
         ctx->p->q->stage_flags
@@ -1184,6 +1229,7 @@ static void ggml_vk_reset_event(vk_context& ctx, vk::Event& event) {
 void ggml_vk_set_event(vk_context& ctx, vk::Event& event) {
     VK_LOG_DEBUG("ggml_vk_set_event()");
 
+    ctx->replay_tracked = false;
     ctx->s->buffer->buf.setEvent(
         event,
         ctx->p->q->stage_flags
@@ -1196,6 +1242,7 @@ void ggml_vk_wait_events(vk_context& ctx, std::vector<vk::Event>&& events) {
         return;
     }
 
+    ctx->replay_tracked = false;
     ctx->s->buffer->buf.waitEvents(
         events,
         ctx->p->q->stage_flags,
@@ -6562,7 +6609,7 @@ void ggml_vk_ctx_begin(vk_device& device, vk_context& subctx) {
         ggml_vk_ctx_end(subctx);
     }
 
-    subctx->seqs.push_back({ ggml_vk_begin_submission(device, *subctx->p) });
+    subctx->seqs.push_back({ ggml_vk_begin_submission(device, *subctx->p, !subctx->replay_owner) });
     subctx->s = subctx->seqs[subctx->seqs.size() - 1].data();
 
     if (vk_instance.debug_utils_support) {
@@ -6582,7 +6629,9 @@ vk_context ggml_vk_get_compute_ctx(ggml_backend_vk_context * ctx) {
     if (!ctx->compute_ctx.expired()) {
         result = ctx->compute_ctx.lock();
     } else {
-        result = ggml_vk_create_context(ctx, ctx->compute_cmd_pool);
+        auto & pool = ctx->replay_active ? ctx->replay_pools[ctx->replay_pool_idx] : ctx->compute_cmd_pool;
+        result = ggml_vk_create_context(ctx, pool);
+        result->replay_owner = ctx->replay_active ? ctx : nullptr;
 
         ctx->compute_ctx = result;
         ggml_vk_ctx_begin(ctx->device, result);
@@ -6629,6 +6678,10 @@ bool ggml_vk_submit_transfer_ctx(ggml_backend_vk_context * ctx) {
     ctx->transfer_ctx.reset();
     return true;
 }
+    if (ctx->record_active && !result->record_compare) {
+        result->record_compare = &ctx->record_current;
+        ggml_vk_record(result, "command buffer");
+    }
 
 size_t ggml_vk_align_size(size_t width, size_t align) {
     VK_LOG_DEBUG("ggml_vk_align_size(" << width << ", " << align << ")");
@@ -8931,6 +8984,7 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
 
     const uint64_t ne10 = src1->ne[0];
     const uint64_t ne11 = src1->ne[1];
+                ggml_vk_record(subctx, "fill", static_cast<VkBuffer>(d_Y->buffer), y_sz);
     const uint64_t ne12 = src1->ne[2];
     // const uint64_t ne13 = src1->ne[3];
 
@@ -14618,6 +14672,11 @@ void ggml_backend_vk_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_
     ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *)buffer->context;
 
     if (size == 0) {
+    for (auto & pool : ctx->replay_pools) {
+        if (pool.pool) {
+            pool.destroy(ctx->device->device);
+        }
+    }
         return;
     }
 
@@ -15017,6 +15076,7 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
 
     if (ggml_backend_buffer_is_host(src->buffer)) {
         vk_buffer pinned_buf = nullptr;
+        cpy_ctx->replay_tracked = false;
         size_t pinned_offset = 0;
         ggml_vk_host_get(ctx->device, src->data, pinned_buf, pinned_offset);
         if (pinned_buf == nullptr) {
@@ -15073,6 +15133,7 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
 
         ggml_vk_ctx_end(compute_ctx);
 
+        compute_ctx->replay_tracked = false;
         for (auto& cpy : compute_ctx->in_memcpys) {
             memcpy(cpy.dst, cpy.src, cpy.n);
         }
@@ -17334,6 +17395,12 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 use_ctx->seqs.back().back().signal_semaphores.push_back({ ctx->stage_use_sem.s, ++ctx->stage_use_sem.value });
                 use_ctx->exit_tensor_idx = -1;
                 ctx->compute_ctx.reset();
+    static const bool record_compare = getenv("GGML_VK_GRAPH_RECORD_COMPARE") != nullptr ||
+        getenv("GGML_VK_GRAPH_REPLAY_COMPARE") != nullptr;
+    ctx->record_active = record_compare && cache_plan && !vk_perf_logger_enabled;
+    if (ctx->record_active) {
+        ctx->record_current.clear();
+    }
                 ggml_vk_compute_forward(ctx, cgraph, cgraph->nodes[submit_node_idx], submit_node_idx, false);
                 submit_after(submit_node_idx, fused_end);
                 ctx->stage_slot_used[s] = ctx->stage_use_sem.value;
@@ -17381,6 +17448,24 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             int prev_node_idx = 0;
             for (int i = 1; i < ctx->query_idx; i++) {
                 auto cur_node_idx = ctx->query_node_idx[i];
+    static const bool replay = getenv("GGML_VK_GRAPH_REPLAY_COMPARE") != nullptr;
+#if !defined(GGML_VULKAN_CHECK_RESULTS)
+    ctx->replay_active = replay && cache_plan && !vk_perf_logger_enabled && !vk_instance.debug_utils_support &&
+        !ctx->stage_blocks_cache && !ctx->submit_pending && ctx->compute_ctx.expired() && !ctx->device->serialize_submissions;
+#endif
+    if (ctx->replay_active) {
+        ctx->replay_same_graph = reuse_plan && ctx->record_previous_uid == cgraph->uid;
+        ctx->replay_pool_idx ^= 1;
+        auto & pool = ctx->replay_pools[ctx->replay_pool_idx];
+        if (pool.pool) {
+            ggml_vk_command_pool_cleanup(ctx->device, pool);
+        } else {
+            pool.init(ctx->device, ctx->device->compute_queue.get());
+        }
+        ctx->replay_current.clear();
+    } else {
+        ctx->replay_previous.clear();
+    }
                 std::vector<ggml_tensor *> nodes;
                 std::vector<const char *> names;
                 for (int node_idx = prev_node_idx; node_idx < cur_node_idx; ++node_idx) {
@@ -17715,6 +17800,48 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                     is_src_of(graph->nodes[j], graph->nodes[c]) &&
                     !(c == current_set.back() && graph->nodes[c]->op == GGML_OP_RMS_NORM && graph->nodes[j]->op == GGML_OP_MUL && empty_or_scheduled_between(c+1, j)) &&
                     !(c == current_set.back() && graph->nodes[c]->op == GGML_OP_UNARY && graph->nodes[j]->op == GGML_OP_MUL && empty_or_scheduled_between(c+1, j)) &&
+    if (ctx->record_active) {
+        if (ctx->record_previous_uid == cgraph->uid) {
+            const auto & want = ctx->record_previous;
+            const auto & got = ctx->record_current;
+            size_t i = 0;
+            while (i < std::min(want.size(), got.size()) &&
+                   want[i].digest == got[i].digest && strcmp(want[i].kind, got[i].kind) == 0) {
+                ++i;
+            }
+            const bool same = i == want.size() && i == got.size();
+            if (same) {
+                ++ctx->record_matches;
+            } else {
+                ++ctx->record_changes;
+            }
+            const unsigned count = ctx->record_changes + ctx->record_matches;
+            if (count <= 8 || count % 64 == 0) {
+                GGML_LOG_INFO("ggml_vulkan: record compare: %u same, %u changed, %zu events, first difference %zu (%s -> %s)\n",
+                    ctx->record_matches, ctx->record_changes, got.size(), i,
+                    i < want.size() ? want[i].kind : "end", i < got.size() ? got[i].kind : "end");
+            }
+        }
+        if (auto pending = ctx->compute_ctx.lock()) {
+            pending->record_compare = nullptr;
+        }
+        ctx->record_current.swap(ctx->record_previous);
+        ctx->record_previous_uid = cgraph->uid;
+        ctx->record_active = false;
+    }
+    if (ctx->replay_active) {
+        if (auto pending = ctx->compute_ctx.lock()) {
+            // A later caller can append readback commands to this buffer.
+            pending->replay_owner = nullptr;
+            ctx->replay_current.clear();
+        }
+        ctx->replay_current.swap(ctx->replay_previous);
+        ctx->replay_active = false;
+        if (ctx->replay_recorded && (ctx->replay_recorded < 16 || ctx->record_matches % 256 == 0)) {
+            GGML_LOG_INFO("ggml_vulkan: replay compare: %u matched submissions used, %u recorded\n",
+                ctx->replay_used, ctx->replay_recorded);
+        }
+    }
                     !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_MUL_MAT && graph->nodes[j]->op == GGML_OP_ADD) &&
                     !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_MUL_MAT_ID && graph->nodes[j]->op == GGML_OP_ADD_ID) &&
                     !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_MUL_MAT_ID && graph->nodes[j]->op == GGML_OP_MUL) &&
