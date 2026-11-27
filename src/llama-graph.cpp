@@ -1459,6 +1459,11 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
 
 void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch) {
     const auto * attn_ctx = mctx->get_attn();
+    static const bool trace_kv = getenv("LLAMA_INKLING_TRACE_UBATCHES") != nullptr;
+    if (trace_kv && ubatch->n_tokens == 1) {
+        LLAMA_LOG_INFO("%s: position %d, full KV %u, SWA KV %u\n", __func__, ubatch->pos[0],
+                attn_ctx->get_base()->get_n_kv(), attn_ctx->get_swa()->get_n_kv());
+    }
 
     // base tensors may not be allocated if there are no non-SWA attention layers
     if (inp_attn->self_k_idxs && inp_attn->self_k_idxs->buffer) {

@@ -1850,6 +1850,10 @@ bool llama_context::set_adapter_cvec(
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+    static const bool trace_ubatches = getenv("LLAMA_INKLING_TRACE_UBATCHES") != nullptr;
+    const bool trace = trace_ubatches && ubatch.n_tokens > 1 &&
+        (model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP);
+    const int64_t t_start = trace ? ggml_time_us() : 0;
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
@@ -1912,11 +1916,17 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
+    const int64_t t_compute = trace ? ggml_time_us() : 0;
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
         return nullptr;
+    }
+    if (trace) {
+        ggml_backend_sched_synchronize(sched.get());
+        LLAMA_LOG_INFO("%s: %u tokens at position %d, setup %.3f ms, compute %.3f ms\n", __func__,
+                ubatch.n_tokens, ubatch.pos[0], (t_compute - t_start) / 1000.0, (ggml_time_us() - t_compute) / 1000.0);
     }
 
     ret = GGML_STATUS_SUCCESS;
