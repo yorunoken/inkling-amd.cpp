@@ -9195,7 +9195,8 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
 
     vk_subbuffer d_D = ggml_vk_tensor_subbuffer(ctx, cgraph->nodes[node_idx + ctx->node_plan.num_additional_fused_ops]);
     vk_subbuffer d_Qx = ggml_vk_tensor_subbuffer(ctx, src0);
-    const vk_buffer & ec_mirror = ((ggml_backend_vk_buffer_context *) src0->buffer->context)->mirror;
+    const auto * weight_buffer = (ggml_backend_vk_buffer_context *) src0->buffer->context;
+    const vk_buffer & ec_mirror = weight_buffer->mirror;
     if (ec_mirror) {
         d_Qx.buffer = ec_mirror;
     }
@@ -9325,7 +9326,7 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
     }
 
     // copy the routed ids to the host for the hot expert cache, once per ids tensor
-    if (ec_mirror) {
+    if (ec_mirror && !weight_buffer->mirror_full) {
         auto & ec = ctx->ec;
         auto it = ec.ids_slot.find(ids);
         if (it == ec.ids_slot.end() && ec.pending_n.size() < 256 && ggml_nelements(ids) <= 64) {
@@ -9968,12 +9969,18 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     if (use_dequant_kv) {
         const uint64_t k_sz = (uint64_t)ggml_nelements(k) * kv_scratch_ts;
         const uint64_t v_sz = (uint64_t)ggml_nelements(v) * kv_scratch_ts;
-        if (ctx->prealloc_size_x < k_sz + v_sz) {
-            ctx->prealloc_size_x = k_sz + v_sz;
+        const bool dedicated = ctx->ec.fast_decode && ctx->ec.initialized;
+        size_t & capacity = dedicated ? ctx->fa_dequant_size : ctx->prealloc_size_x;
+        vk_buffer & scratch = dedicated ? ctx->fa_dequant_scratch : ctx->prealloc_x;
+        if (dedicated) {
+            ctx->fa_dequant_graph = true;
+        }
+        if (capacity < k_sz + v_sz) {
+            capacity = k_sz + v_sz;
             ggml_vk_preallocate_buffers(ctx, subctx);
         }
-        vk_subbuffer k_dst = vk_subbuffer{ ctx->prealloc_x, 0,    k_sz };
-        vk_subbuffer v_dst = vk_subbuffer{ ctx->prealloc_x, k_sz, v_sz };
+        vk_subbuffer k_dst = vk_subbuffer{ scratch, 0,    k_sz };
+        vk_subbuffer v_dst = vk_subbuffer{ scratch, k_sz, v_sz };
         const uint32_t k_nel = (uint32_t)ggml_nelements(k);
         const uint32_t v_nel = (uint32_t)ggml_nelements(v);
         if (kv_raw_strided) {
@@ -13804,6 +13811,8 @@ void ggml_vk_leaky_relu(ggml_backend_vk_context * ctx, vk_context& subctx, const
     ggml_vk_op_f32(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_LEAKY_RELU, std::move(p));
 }
 
+static void ggml_vk_ec_drop_buf(ggml_backend_vk_context * ctx, const vk_buffer & buf);
+
 void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subctx) {
 #if defined(GGML_VULKAN_RUN_TESTS)
     const std::vector<size_t> vals {
@@ -13912,6 +13921,11 @@ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subct
             ggml_vk_destroy_buffer(ctx->prealloc_x);
         }
         ctx->prealloc_x = ggml_vk_create_buffer_device(ctx->device, ctx->prealloc_size_x);
+    }
+    if (ctx->fa_dequant_size && (!ctx->fa_dequant_scratch || ctx->fa_dequant_scratch->size < ctx->fa_dequant_size)) {
+        ggml_vk_ec_drop_buf(ctx, ctx->fa_dequant_scratch);
+        ggml_vk_destroy_buffer(ctx->fa_dequant_scratch);
+        ctx->fa_dequant_scratch = ggml_vk_create_buffer_device(ctx->device, ctx->fa_dequant_size);
     }
     if (ctx->prealloc_y == nullptr || (ctx->prealloc_size_y > 0 && ctx->prealloc_y->size < ctx->prealloc_size_y)) {
         VK_LOG_MEMORY("ggml_vk_preallocate_buffers(y_size: " << ctx->prealloc_size_y << ")");
@@ -14658,6 +14672,7 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
 
     ggml_vk_graph_cleanup(ctx);
 
+    ggml_vk_destroy_buffer(ctx->fa_dequant_scratch);
     ggml_vk_destroy_buffer(ctx->prealloc_x);
     ggml_vk_destroy_buffer(ctx->prealloc_y);
     ggml_vk_destroy_buffer(ctx->prealloc_split_k);
@@ -16866,6 +16881,7 @@ static void ggml_vk_ec_drop_buf(ggml_backend_vk_context * ctx, const vk_buffer &
         for (auto it = ec.resident.begin(); it != ec.resident.end();) {
             if (ec.pages[it->second].first == bi) {
                 binds[it->first.first].push_back({ it->first.second * P, P, it->first.first->dev_buffer->device_memory, it->first.second * P });
+                it->first.first->mirror_full = false;
                 it = ec.resident.erase(it);
             } else {
                 ++it;
@@ -16939,6 +16955,9 @@ static bool ggml_vk_ec_init(ggml_backend_vk_context * ctx, ggml_backend_vk_buffe
         if (!ec.initialized) {
             ec.page_size = 65536;
             ec.mem_type_bits = req.memoryTypeBits;
+            const char * fast_decode = getenv("GGML_VK_INKLING_DECODE");
+            ec.fast_decode = fast_decode && atoi(fast_decode) != 0 && device->architecture == AMD_RDNA4 &&
+                             device->driver_id == vk::DriverId::eMesaRadv;
             ec.initialized = true;
             device->ec_ctx = ctx;
             const size_t pool_size = budget / ec.page_size * ec.page_size;
@@ -16987,6 +17006,7 @@ static void ggml_vk_ec_evict_blocked(ggml_backend_vk_context * ctx) {
             const uint64_t p = it->first.second;
             binds[bc].push_back({ p * P, P, bc->dev_buffer->device_memory, p * P });
             ec.free_pages.push_back(it->second);
+            bc->mirror_full = false;
             it = ec.resident.erase(it);
         } else {
             ++it;
@@ -17080,6 +17100,7 @@ static void ggml_vk_ec_prepare(ggml_backend_vk_context * ctx, const ggml_cgraph 
     if (cgraph->uid == 0 || ec.bounds_uid != cgraph->uid) {
         ec.bounds_uid = cgraph->uid;
         end.clear();
+        ctx->fa_dequant_graph = false;
         const char * setting = getenv("GGML_VK_EXPERT_CACHE_BORROW");
         const bool borrow = !setting || atoi(setting) != 0;
         static const bool borrow_kv = [] { const char * e = getenv("GGML_VK_EXPERT_CACHE_BORROW_KV"); return !e || atoi(e) != 0; }();
@@ -17145,6 +17166,11 @@ static void ggml_vk_ec_prepare(ggml_backend_vk_context * ctx, const ggml_cgraph 
         }
         for (int i = 0; i < cgraph->n_nodes; i++) {
             const ggml_tensor * node = cgraph->nodes[i];
+            // Prefill may use the entire dequantization buffer. Reclaim it before recording the graph.
+            if (ctx->fa_dequant_scratch && (node->op == GGML_OP_FLASH_ATTN_EXT || node->op == GGML_OP_FLASH_ATTN_EXT_BANDED) &&
+                node->src[0]->ne[1] >= 64) {
+                ctx->fa_dequant_graph = true;
+            }
             for (int s = -1; s < GGML_MAX_SRC; s++) {
                 const ggml_tensor * t = s < 0 ? node : node->src[s];
                 if (!t || !t->buffer || t->buffer->buft != &ctx->device->buffer_type ||
@@ -17161,6 +17187,9 @@ static void ggml_vk_ec_prepare(ggml_backend_vk_context * ctx, const ggml_cgraph 
             }
         }
     }
+    if (ctx->fa_dequant_scratch && !ctx->fa_dequant_graph) {
+        ggml_vk_ec_add_buf(ctx, ctx->fa_dequant_scratch, 4);
+    }
     std::vector<bool> dead(ec.bufs.size(), false);
     bool needs_eviction = false;
     for (size_t bi = 0; bi < ec.bufs.size(); bi++) {
@@ -17170,6 +17199,8 @@ static void ggml_vk_ec_prepare(ggml_backend_vk_context * ctx, const ggml_cgraph 
         const size_t old_block = ec.buf_block[bi];
         if (ec.buf_kind[bi] == 1) {
             ec.buf_block[bi] = staging ? ec.bufs[bi]->size : 0;
+        } else if (ec.buf_kind[bi] == 4) {
+            ec.buf_block[bi] = ctx->fa_dequant_graph ? ec.bufs[bi]->size : 0;
         } else if (ec.buf_kind[bi] == 2) {
             dead[bi] = ec.bufs[bi].use_count() == 1;
             auto it = end.find(ec.bufs[bi].get());
@@ -17292,9 +17323,29 @@ static void ggml_vk_ec_update(ggml_backend_vk_context * ctx, bool readback_ready
             }
         }
     }
+    std::map<ggml_backend_vk_buffer_context *, std::vector<uint8_t>> want;
+    bool fill_all = false;
+    if (ctx->ec.fast_decode && !prefill) {
+        size_t required = 0;
+        for (const auto & entry : ec.score) {
+            auto * bc = (ggml_backend_vk_buffer_context *) entry.first->buffer->context;
+            if (want.try_emplace(bc).second) {
+                required += bc->dev_buffer->size / P;
+            }
+        }
+        // Every page fits, including padding. Routing readbacks resume on the first eviction.
+        fill_all = !want.empty() && required <= n_pages;
+        if (fill_all) {
+            for (auto & [bc, mask] : want) {
+                mask.assign(bc->dev_buffer->size / P, 1);
+            }
+            units.clear();
+        } else {
+            want.clear();
+        }
+    }
     std::sort(units.begin(), units.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
 
-    std::map<ggml_backend_vk_buffer_context *, std::vector<uint8_t>> want;
     size_t n_wanted = 0;
     for (const auto & [score, unit] : units) {
         const ggml_tensor * w = unit.first;
@@ -17332,6 +17383,7 @@ static void ggml_vk_ec_update(ggml_backend_vk_context * ctx, bool readback_ready
         binds[bc].push_back({ p * P, P, bc->dev_buffer->device_memory, p * P });
         ec.free_pages.push_back(it->second);
         usable.push_back(it->second);
+        bc->mirror_full = false;
         it = ec.resident.erase(it);
     }
     for (auto & [bc, b] : binds) {
@@ -17360,7 +17412,13 @@ static void ggml_vk_ec_update(ggml_backend_vk_context * ctx, bool readback_ready
             taken[pg] = 1;
             ec.resident[{ bc, p }] = pg;
             const auto [bi, off] = ec.pages[pg];
-            copies[{ bc, bi }].push_back({ p * P, off, P });
+            auto & regions = copies[{ bc, bi }];
+            if (ec.fast_decode && !regions.empty() && regions.back().srcOffset + regions.back().size == p * P &&
+                regions.back().dstOffset + regions.back().size == off) {
+                regions.back().size += P;
+            } else {
+                regions.push_back({ p * P, off, P });
+            }
             if (ec.buf_kind[bi] == 3) {
                 ec.buf_dirty[bi][off / P] = 1;
             }
@@ -17384,6 +17442,11 @@ static void ggml_vk_ec_update(ggml_backend_vk_context * ctx, bool readback_ready
     }
     for (auto & [bc, b] : binds) {
         ggml_vk_ec_bind(ctx, bc->mirror, b);
+    }
+    if (fill_all) {
+        for (const auto & [bc, mask] : want) {
+            bc->mirror_full = true;
+        }
     }
 }
 

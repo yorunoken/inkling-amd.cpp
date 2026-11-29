@@ -1836,6 +1836,19 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                   llama_pos p0 = -1;
             const llama_pos p1 = ubatch->pos[iq];
 
+            // A dense prefix visible to this query needs only two mask fills.
+            if (!swa && !alibi && !is_2d && !rows && n_tps == 1 && n_kv >= 65536) {
+                const uint32_t used = cells.get_used();
+                if (used == cells.used_max_p1() && used == cells.seq_pos_get(seq_id).size() &&
+                    (!causal || cells.seq_pos_max(seq_id) <= p1)) {
+                    T * row = data + i*n_kv;
+                    const int64_t count = std::min<int64_t>(used, n_kv);
+                    std::fill_n(row, count, mask_keep);
+                    std::fill(row + count, row + n_kv, mask_drop);
+                    continue;
+                }
+            }
+
             // for M-RoPE
             const llama_pos p1_x = is_2d ? ubatch->pos[iq + ubatch->n_tokens*2] : 0;
             const llama_pos p1_y = is_2d ? ubatch->pos[iq + ubatch->n_tokens]   : 0;

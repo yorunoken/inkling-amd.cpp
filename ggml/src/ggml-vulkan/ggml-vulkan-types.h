@@ -1475,6 +1475,9 @@ struct ggml_backend_vk_context {
     std::vector<vk_buffer> stage_slots;
     std::vector<uint64_t> stage_slot_used;
     std::vector<int> stage_nodes;
+    vk_buffer fa_dequant_scratch;
+    size_t fa_dequant_size = 0;
+    bool fa_dequant_graph = false;
     size_t stage_size = 0;
     bool stage_blocks_cache = false;
     int first_system_matmul = 0;
@@ -1486,7 +1489,7 @@ struct ggml_backend_vk_context {
         size_t page_size = 0;
         uint32_t mem_type_bits = 0;
         // memory that holds cache pages, bound at offset 0: the dedicated pool (kind 0), prefill staging slots (kind 1),
-        // compute buffers (kind 2) and KV buffers (kind 3). A graph's own range of kinds 1 and 2 (block) is evicted
+        // compute buffers (kind 2), KV buffers (kind 3), and FA dequantization scratch (kind 4). A graph's own range of kinds 1 and 2 (block) is evicted
         // before it runs; kind 3 blocks the pages in buf_mask: the rows graphs use of each KV tensor, plus host writes.
         std::vector<vk_buffer> bufs;
         std::vector<int> buf_kind;
@@ -1501,6 +1504,7 @@ struct ggml_backend_vk_context {
         std::map<std::pair<ggml_backend_vk_buffer_context *, uint64_t>, uint32_t> resident; // mirror page -> page
         bool refill = false;
         bool initialized = false;
+        bool fast_decode = false;
         std::map<const ggml_tensor *, std::vector<std::optional<float>>> score;              // weight -> recent picks per expert
         vk_buffer readback;
         std::vector<std::pair<const ggml_tensor *, uint32_t>> pending;                     // weight, readback slot
@@ -1563,6 +1567,7 @@ struct ggml_backend_vk_buffer_context {
     std::string name;
     // system memory buffers: sparse alias of dev_buffer whose pages can be rebound to VRAM (hot expert cache)
     vk_buffer mirror;
+    bool mirror_full = false;
 
     ggml_backend_vk_buffer_context(vk_device_ref device, vk_buffer&& dev_buffer, std::string& name) :
         device(device),
