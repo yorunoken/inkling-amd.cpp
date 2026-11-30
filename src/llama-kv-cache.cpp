@@ -2136,6 +2136,30 @@ bool llama_kv_cache::has_cell_ext() const {
     return hparams.n_pos_per_embd() > 1 || hparams.ple_n_heads > 0;
 }
 
+// Every used cell holds a distinct position of seq_id and the last w = min(extent, used) cells hold the w positions
+// ending at p1 in order: no other cell can be closer than extent, so the row is two constant fills and one short
+// loop instead of a pass over all n_kv cells (205k per token at a 200k fill). Same values as the per-cell loop.
+static bool set_relative_pos_dense(const llama_kv_cells & cells, llama_seq_id seq_id, llama_pos p1, uint32_t extent,
+        int32_t * row, int64_t n_kv) {
+    const uint32_t used = cells.get_used();
+    if (used == 0 || used > n_kv || used != cells.used_max_p1() || used != cells.seq_pos_get(seq_id).size() ||
+        cells.seq_pos_max(seq_id) > p1) {
+        return false;
+    }
+    const uint32_t w = std::min(extent, used);
+    for (uint32_t j = used - w; j < used; ++j) {
+        if (cells.pos_get(j) != p1 - (llama_pos) (used - 1 - j)) {
+            return false;
+        }
+    }
+    std::fill_n(row, used - w, (int32_t) extent);
+    for (uint32_t j = used - w; j < used; ++j) {
+        row[j] = (int32_t) (used - 1 - j);
+    }
+    std::fill(row + used, row + n_kv, (int32_t) extent);
+    return true;
+}
+
 void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
     GGML_ASSERT(dst->type == GGML_TYPE_I32);
     const int64_t n_kv = dst->ne[0];
@@ -2143,7 +2167,11 @@ void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatc
     std::vector<int32_t> staging(is_host ? 0 : n_kv * ubatch->n_tokens);
     auto * data = is_host ? (int32_t *) dst->data : staging.data();
     for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
-        const auto & cells = v_cells.at(seq_to_stream.at(ubatch->seq_id[i][0]));
+        const llama_seq_id seq_id = ubatch->seq_id[i][0];
+        const auto & cells = v_cells.at(seq_to_stream.at(seq_id));
+        if (n_kv >= 4 * (int64_t) extent && set_relative_pos_dense(cells, seq_id, ubatch->pos[i], extent, data + i*n_kv, n_kv)) {
+            continue;
+        }
         for (int64_t j = 0; j < n_kv; ++j) {
             const int64_t distance = cells.is_empty(j) ? -1 : int64_t(ubatch->pos[i]) - cells.pos_get(j);
             data[i*n_kv + j] = distance >= 0 && distance < extent ? distance : extent;
