@@ -2527,6 +2527,15 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
             cr.data.emplace_back(cell_range_begin, cells.size());
         }
 
+        // a wrapped SWA ring holds its window as two runs, the newest positions at the lower cells: write them oldest
+        // first, so a restore fills its cells in position order and the next ubatch finds the ring position-contiguous
+        // (banded attention instead of a dense bias the reserved compute buffer does not cover)
+        if (seq_id != -1) {
+            std::sort(cr.data.begin(), cr.data.end(), [&cells](const auto & a, const auto & b) {
+                return cells.pos_get(a.first) < cells.pos_get(b.first);
+            });
+        }
+
         // DEBUG CHECK: Sum of cell counts in ranges should equal the total cell count
         uint32_t cell_count_check = 0;
         for (const auto & range : cr.data) {
