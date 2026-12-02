@@ -153,6 +153,36 @@ void block_a_to_shmem(block_a_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
     }
 }
 
+#elif defined(DATA_A_Q2_0)
+
+// 64-value blocks: ib is a 32-value half, a thread takes 8 values (2 bytes)
+struct block_a_prefetch {
+    uint32_t qs;
+    float16_t d;
+};
+
+block_a_prefetch block_a_load(uint ib, uint loadr) {
+    block_a_prefetch blk;
+    blk.qs = uint32_t(data_a_packed16[ib / 2].qs[(ib % 2) * 4 + loadr]);
+    blk.d = data_a_packed16[ib / 2].d;
+    return blk;
+}
+
+// 4 x 2-bit codes 0..3 of one byte to int8 values -1..2
+uint32_t q2_0_byte_to_i8(const uint32_t b) {
+    const uint32_t q = (b & 0x3u) | ((b & 0xCu) << 6) | ((b & 0x30u) << 12) | ((b & 0xC0u) << 18);
+    return ((q | 0x80808080) - 0x01010101) ^ 0x80808080;
+}
+
+void block_a_to_shmem(block_a_prefetch blk, uint buf_ib, uint ks, uint loadr, bool in_bounds) {
+    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2    ] = q2_0_byte_to_i8(blk.qs & 0xFFu);
+    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2 + 1] = q2_0_byte_to_i8(blk.qs >> 8);
+
+    if (loadr == 0) {
+        buf_a_d[ks * BM + buf_ib] = in_bounds ? float(blk.d) : 0.0f;
+    }
+}
+
 #elif defined(DATA_A_IQ4_NL)
 
 struct block_a_prefetch {
