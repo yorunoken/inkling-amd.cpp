@@ -1066,6 +1066,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_row_norm_clip_f32;
     vk_pipeline pipeline_control_mix_f32;
     vk_pipeline pipeline_control_projection[2][2];
+    vk_pipeline pipeline_quest_seal;
+    vk_pipeline pipeline_quest_score;
     vk_pipeline pipeline_inkling_mix_f32;
     vk_pipeline pipeline_inkling_mix_tail_f32;
     vk_pipeline pipeline_inkling_mix_norm_f32;

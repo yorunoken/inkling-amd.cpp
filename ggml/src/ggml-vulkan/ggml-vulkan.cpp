@@ -4193,6 +4193,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_post_nocomb_f32,"dsv4_hc_post_nocomb_f32",dsv4_hc_post_f32_len, dsv4_hc_post_f32_data, "main", 5, sizeof(vk_op_dsv4_hc_post_push_constants), {256, 1, 1}, { 256, 0 }, 1);
     if (device->subgroup_arithmetic && device->subgroup_size == 64 &&
         (!device->subgroup_size_control || (device->subgroup_min_size <= 64 && device->subgroup_max_size >= 64))) {
+        if (device->subgroup_ballot) {
+            ggml_vk_create_pipeline(device, device->pipeline_quest_seal, "quest_seal", quest_seal_len, quest_seal_data, "main", 3,
+                4*sizeof(uint32_t), {1, 1, 1}, {}, 1, false, true, device->subgroup_size_control ? 64 : 0);
+            ggml_vk_create_pipeline(device, device->pipeline_quest_score, "quest_score", quest_score_len, quest_score_data, "main", 4,
+                4*sizeof(uint32_t), {1, 1, 1}, {}, 1, false, true, device->subgroup_size_control ? 64 : 0);
+        }
         ggml_vk_create_pipeline(device, device->pipeline_inkling_mix_f32, "inkling_mix_f32", inkling_mix_f32_len, inkling_mix_f32_data, "main", 6, sizeof(vk_op_inkling_mix_push_constants), {1, 1, 1}, {0, 0}, 1, false, true, device->subgroup_size_control ? 64 : 0);
         ggml_vk_create_pipeline(device, device->pipeline_inkling_mix_tail_f32, "inkling_mix_tail_f32", inkling_mix_f32_len, inkling_mix_f32_data, "main", 6, sizeof(vk_op_inkling_mix_push_constants), {1, 1, 1}, {1, 0}, 1, false, true, device->subgroup_size_control ? 64 : 0);
         ggml_vk_create_pipeline(device, device->pipeline_inkling_mix_norm_f32, "inkling_mix_norm_f32",
@@ -9516,6 +9522,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const ggml_tensor * rel = dst->op == GGML_OP_FLASH_ATTN_EXT_BANDED ? dst->src[6] : nullptr;
     const ggml_tensor * rel_pos = rel ? dst->src[7] : nullptr;
     const ggml_tensor * rel_table = rel ? dst->src[8] : nullptr;
+    const ggml_tensor * blocks = rel ? dst->src[9] : nullptr;
     const uint32_t rel_extent = rel_table ? (uint32_t) rel_table->ne[1] : rel ? (uint32_t) rel->ne[0] : 0;
     // ring buffer K/V: row kv_rot holds the oldest position
     const uint32_t kv_rot = rel ? (uint32_t) ggml_get_op_params_i32(dst, 5) : 0;
@@ -9693,7 +9700,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                (cm2_decode_k || (k_stride & 7) == 0) && (cm2_decode_v || (v_stride & 7) == 0);
     };
     uint32_t alignment = tuning_params.block_cols;
-    bool aligned = fa_aligned(tuning_params);
+    bool aligned = fa_aligned(tuning_params) && (!blocks || (16*blocks->ne[0]) % alignment == 0);
 
     if (tuning_params.flip) {
         // flipped coopmat1 path reads K/V rows with 16-byte loads
@@ -9717,6 +9724,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     vk_fa_pipeline_state fa_pipeline_state = get_fa_pipeline_state(ctx->device, tuning_params, HSK, HSV, aligned, f32acc,
                                                                    mask != nullptr, use_mask_opt, logit_softcap != 0, use_sparse, gqa_head_mask,
                                                                    k_type_eff, v_type_eff, rel_extent, rel_pos != nullptr);
+    if (blocks) {
+        fa_pipeline_state.flags &= ~1024u;
+        fa_pipeline_state.flags |= 8192u;
+    }
     if (rel_table) {
         GGML_ASSERT(tuning_params.path == FA_COOPMAT1 && !tuning_params.flip && !rel_pos && !use_sparse &&
                     !kv_rot && tuning_params.block_rows == 16 && tuning_params.block_cols == 64);
@@ -9817,7 +9828,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
     }
 
-    uint32_t split_kv = KV;
+    const uint32_t list_cells = blocks ? 16*blocks->ne[0] : KV;
+    uint32_t split_kv = list_cells;
     uint32_t split_k = 1;
 
     // Intel Alchemist prefers more workgroups
@@ -9859,8 +9871,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     if (!use_sparse && split_k > 1) {
         // Try to evenly split KV into split_k chunks, but it needs to be a multiple
         // of "align", so recompute split_k based on that.
-        split_kv = ROUNDUP_POW2(std::max(1u, KV / split_k), alignment);
-        split_k = CEIL_DIV(KV, split_kv);
+        split_kv = ROUNDUP_POW2(std::max(1u, list_cells / split_k), alignment);
+        split_k = CEIL_DIV(list_cells, split_kv);
     }
 
     if (xe_fa_opt) {
@@ -9954,6 +9966,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     vk_subbuffer mask_buf = mask ? ggml_vk_tensor_subbuffer(ctx, mask) : q_buf;
     vk_subbuffer sinks_buf = sinks ? ggml_vk_tensor_subbuffer(ctx, sinks) : q_buf;
     vk_subbuffer mask_opt_buf = use_mask_opt ? ggml_vk_subbuffer(ctx, ctx->prealloc_y, 0) : q_buf;
+    if (blocks) {
+        mask_opt_buf = ggml_vk_tensor_subbuffer(ctx, blocks);
+    }
     vk_subbuffer sparse_buf = use_sparse ? ggml_vk_subbuffer(ctx, ctx->prealloc_y, 0) : q_buf;
     if (rel_pos) {
         sparse_buf = ggml_vk_tensor_subbuffer(ctx, rel_pos);
@@ -10069,7 +10084,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         ggml_vk_sync_buffers(ctx, subctx);
     }
 
-    const vk_flash_attn_push_constants pc = { N, KV,
+    const vk_flash_attn_push_constants pc = { N, list_cells,
                                               (uint32_t)ne1, (uint32_t)ne2, (uint32_t)ne3,
                                               (uint32_t)neq2, (uint32_t)neq3,
                                               (uint32_t)nek2, (uint32_t)nek3,
@@ -13074,7 +13089,9 @@ void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
 
     // tournament path is faster where it fits; use radix-select only past its k limit
     const uint32_t k_min_pipeline = std::max((uint32_t) log2f(float(k)) + 1, ctx->device->subgroup_size_log2);
-    if (k_min_pipeline >= num_topk_pipelines || ctx->device->pipeline_topk_f32[k_min_pipeline] == nullptr) {
+    // The Quest consumer only needs a set. Radix selection emits it in one dispatch.
+    const bool quest_radix = src0->op == GGML_OP_QUEST_SCORE && ctx->device->pipeline_topk_radix_f32;
+    if (quest_radix || k_min_pipeline >= num_topk_pipelines || ctx->device->pipeline_topk_f32[k_min_pipeline] == nullptr) {
         vk_pipeline pipeline = ctx->device->pipeline_topk_radix_f32;
         GGML_ASSERT(pipeline != nullptr);
 
@@ -14512,6 +14529,25 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         ggml_vk_lightning_indexer(ctx, compute_ctx, node);
 
         break;
+
+    case GGML_OP_QUEST_SEAL: {
+        auto pipeline = ctx->device->pipeline_quest_seal;
+        ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+        const std::vector<uint32_t> pc = { (uint32_t)src0->ne[2]/16, (uint32_t)node->ne[1],
+                                           (uint32_t)node->ne[0], src0->type == GGML_TYPE_Q8_0 };
+        ggml_vk_dispatch_pipeline(ctx, compute_ctx, pipeline, { ggml_vk_tensor_subbuffer(ctx, src0),
+                ggml_vk_tensor_subbuffer(ctx, src2), ggml_vk_tensor_subbuffer(ctx, node) }, pc, {32, pc[1], 1});
+    } break;
+
+    case GGML_OP_QUEST_SCORE: {
+        auto pipeline = ctx->device->pipeline_quest_score;
+        ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+        const std::vector<uint32_t> pc = { (uint32_t)node->ne[0], (uint32_t)node->ne[1],
+                                           (uint32_t)src1->ne[0], (uint32_t)ggml_get_op_params_i32(node, 0) };
+        ggml_vk_dispatch_pipeline(ctx, compute_ctx, pipeline, { ggml_vk_tensor_subbuffer(ctx, src0),
+                ggml_vk_tensor_subbuffer(ctx, src1), ggml_vk_tensor_subbuffer(ctx, src2),
+                ggml_vk_tensor_subbuffer(ctx, node) }, pc, {pc[0], pc[1], 1});
+    } break;
 
     case GGML_OP_TOP_K_MASK:
         ggml_vk_top_k_mask(ctx, compute_ctx, node);
@@ -19334,6 +19370,12 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 }
                 return true;
             }
+        case GGML_OP_QUEST_SEAL:
+        case GGML_OP_QUEST_SCORE:
+            return device->pipeline_quest_score && op->ne[1] <= device->properties.limits.maxComputeWorkGroupCount[1] &&
+                   (op->op == GGML_OP_QUEST_SEAL || op->ne[0] <= device->properties.limits.maxComputeWorkGroupCount[0]) &&
+                   (op->src[0]->view_offs | op->src[1]->view_offs | op->src[2]->view_offs) %
+                       device->properties.limits.minStorageBufferOffsetAlignment == 0;
         case GGML_OP_TOP_K_MASK:
             {
                 const ggml_tensor * mask = op->src[0];

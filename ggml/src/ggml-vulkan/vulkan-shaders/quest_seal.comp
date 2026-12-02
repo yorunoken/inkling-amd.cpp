@@ -1,0 +1,77 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+layout(local_size_x = 64) in;
+layout(binding = 0) readonly buffer Keys { uint16_t keys[]; };
+layout(binding = 1) readonly buffer State { int fill; uint generation; };
+layout(binding = 2) buffer Index { uint index[]; };
+layout(push_constant) uniform Params { uint blocks; uint heads; uint words; uint q8; } p;
+
+uint bound16(float x, bool upper) {
+    uint bits = packHalf2x16(vec2(x, 0)) & 65535u;
+    float rounded = unpackHalf2x16(bits).x;
+    if (upper ? rounded < x : rounded > x) {
+        bits = (upper == (x > 0)) ? bits + 1 : bits - 1;
+    }
+    return bits;
+}
+
+void main() {
+    uint shard = gl_WorkGroupID.x;
+    uint head = gl_WorkGroupID.y;
+    uint lane = gl_LocalInvocationIndex;
+    uint cursor = head*p.words + 2*shard;
+    uint end = min(uint(max(fill, 0))/16, p.blocks);
+    uint count = (end + 31 - shard)/32;
+    uvec2 previous = uvec2(0);
+    if (lane == 0) {
+        previous = uvec2(index[cursor], index[cursor + 1]);
+    }
+    previous = subgroupBroadcastFirst(previous);
+    uint first = previous.x == generation ? min(previous.y, count) : 0;
+    if (first == count && previous.x == generation) {
+        return;
+    }
+    for (uint b = 32*first + shard; b < end; b += 32) {
+        vec2 lo = vec2(3.402823466e38), hi = -lo;
+        for (uint i = 0; i < 16; ++i) {
+            uint row = (16*b + i)*p.heads + head;
+            vec2 x;
+            if (p.q8 != 0) {
+                uint group = (4*row + lane/16)*17;
+                float scale = unpackHalf2x16(uint(keys[group])).x;
+                int pair = int(keys[group + 1 + lane%16]);
+                x = scale*vec2(bitfieldExtract(pair, 0, 8), bitfieldExtract(pair, 8, 8));
+            } else {
+                uint off = 128*row + 2*lane;
+                x = unpackHalf2x16(uint(keys[off]) | (uint(keys[off+1]) << 16));
+            }
+            lo = min(lo, x);
+            hi = max(hi, x);
+        }
+        uint record = ((b + 1)*p.heads + head)*p.words;
+        if (p.words == 65) {
+            float peak = subgroupMax(max(max(-lo.x, -lo.y), max(hi.x, hi.y)));
+            float scale = peak > 0 ? peak*(1.0/126.0) : 1.0;
+            ivec2 l = ivec2(floor(lo/scale)), u = ivec2(ceil(hi/scale));
+            l -= ivec2(greaterThan(vec2(l)*scale, lo));
+            u += ivec2(lessThan(vec2(u)*scale, hi));
+            l += ivec2(lessThanEqual(vec2(l+1)*scale, lo));
+            u -= ivec2(greaterThanEqual(vec2(u-1)*scale, hi));
+            index[record + lane] = (uint(l.x) & 255) | ((uint(u.x) & 255) << 8) |
+                                   ((uint(l.y) & 255) << 16) | (uint(u.y) << 24);
+            if (lane == 0) {
+                index[record + 64] = floatBitsToUint(scale);
+            }
+        } else {
+            index[record + 2*lane] = bound16(lo.x, false) | (bound16(hi.x, true) << 16);
+            index[record + 2*lane + 1] = bound16(lo.y, false) | (bound16(hi.y, true) << 16);
+        }
+    }
+    if (lane == 0) {
+        index[cursor] = generation;
+        index[cursor + 1] = count;
+    }
+}

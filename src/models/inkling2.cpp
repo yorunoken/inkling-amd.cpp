@@ -432,6 +432,17 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs() {
     attn = inp->get_attn();
     recr = inp->get_recr();
 
+    const auto * base = attn->mctx->get_base();
+    inp->quest_decode = cparams.flash_attn && cparams.causal_attn && n_tokens == 1 &&
+            base->get_quest_width();
+    if (inp->quest_decode) {
+        inp->quest_blocks = base->get_quest_blocks(ubatch);
+        if (inp->quest_blocks) {
+            inp->quest_state = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 2);
+            ggml_set_input(inp->quest_state);
+        }
+    }
+
     // Prefill uses implicit distances over a position-contiguous cache. Decode uses the padded cache shape for graph reuse.
     inp->banded = cparams.flash_attn && n_tokens > n_tokens_banded_min;
     for (int i = 0; i < 2 && inp->banded; ++i) {
@@ -656,6 +667,17 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             }
             if (indexed) {
                 ggml_flash_attn_ext_banded_set_rel_pos(cur, rel_pos);
+                if (!is_swa && inp->quest_blocks && cache->get_quest_index(il)) {
+                    auto * index = ggml_quest_seal(ctx0, k_all, cache->get_quest_index(il), inp->quest_state);
+                    auto * q = ggml_reshape_2d(ctx0, Qcur, n_embd_head, n_head);
+                    auto * scores = ggml_quest_score(ctx0, q, index, inp->quest_state, n_kv/16, hparams.n_relative_extent);
+                    auto * picks = ggml_top_k(ctx0, scores, inp->quest_blocks);
+                    auto * dev = model.dev_layer(il);
+                    if (ggml_backend_dev_supports_op(dev, index) && ggml_backend_dev_supports_op(dev, scores) &&
+                            ggml_backend_dev_supports_op(dev, picks)) {
+                        ggml_flash_attn_ext_banded_set_blocks(cur, picks);
+                    }
+                }
             } else if (inp->kv_rot[is_swa]) {
                 ggml_flash_attn_ext_banded_set_kv_rot(cur, inp->kv_rot[is_swa]);
             }

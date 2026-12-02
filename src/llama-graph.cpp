@@ -1459,6 +1459,10 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
 
 void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch) {
     const auto * attn_ctx = mctx->get_attn();
+    if (quest_state && quest_state->buffer) {
+        const uint32_t data[] = { (uint32_t)ubatch->pos[0] + 1, attn_ctx->get_base()->get_quest_generation() };
+        ggml_backend_tensor_set(quest_state, data, 0, sizeof(data));
+    }
     static const bool trace_kv = getenv("LLAMA_INKLING_TRACE_UBATCHES") != nullptr;
     if (trace_kv && ubatch->n_tokens == 1) {
         LLAMA_LOG_INFO("%s: position %d, full KV %u, SWA KV %u\n", __func__, ubatch->pos[0],
@@ -1514,6 +1518,10 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
     bool res = true;
 
     const auto * attn_ctx = mctx->get_attn();
+
+    if (quest_decode) {
+        res &= quest_blocks == attn_ctx->get_base()->get_quest_blocks(params.ubatch);
+    }
 
     // the masks are always dense, see build_inp_mem_hybrid_iswa_rel()
 

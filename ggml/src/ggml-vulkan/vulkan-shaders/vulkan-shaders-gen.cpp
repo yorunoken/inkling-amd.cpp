@@ -1108,6 +1108,8 @@ void process_shaders() {
     string_to_spv("control_projection_f32", "control_projection.comp", {{"ACC_TYPE", "float"}}, true, true);
     string_to_spv("control_projection_f16acc", "control_projection.comp", {{"ACC_TYPE", "float16_t"}, {"ACC_F16", "1"}}, true, true);
 #endif
+    string_to_spv("quest_seal", "quest_seal.comp", {});
+    string_to_spv("quest_score", "quest_score.comp", {});
     string_to_spv("inkling_mix_f32", "inkling_mix.comp", {});
     string_to_spv("conv_step_f32", "conv_step.comp", {});
     string_to_spv("top_k_mask_f16", "top_k_mask.comp", {{"MASK_TYPE", "uint16_t"}});

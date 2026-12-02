@@ -14,6 +14,43 @@
 #include <stdexcept>
 #include <unordered_map>
 
+struct inkling_sparse_config {
+    int32_t width = 0;
+    int32_t min_fill = 32768;
+    bool f16 = false;
+};
+
+static const inkling_sparse_config & inkling_sparse() {
+    static const inkling_sparse_config cfg = [] {
+        inkling_sparse_config c;
+        const char * enable = getenv("GGML_INKLING_SPARSE_DECODE");
+        if (!enable || strcmp(enable, "1") != 0) {
+            return c;
+        }
+        auto number = [](const char * name, int32_t fallback) -> int32_t {
+            const char * s = getenv(name);
+            if (!s) {
+                return fallback;
+            }
+            char * end;
+            const long long value = strtoll(s, &end, 10);
+            if (*end || value < 1 || value > INT32_MAX) {
+                throw std::runtime_error(std::string("invalid ") + name);
+            }
+            return (int32_t)value;
+        };
+        c.width = number("GGML_INKLING_SPARSE_W", 8192);
+        c.min_fill = number("GGML_INKLING_SPARSE_MIN_FILL", 32768);
+        const char * type = getenv("GGML_INKLING_SPARSE_INDEX");
+        c.f16 = type && strcmp(type, "f16") == 0;
+        if (type && !c.f16 && strcmp(type, "i8") != 0) {
+            throw std::runtime_error("GGML_INKLING_SPARSE_INDEX must be i8 or f16");
+        }
+        return c;
+    }();
+    return cfg;
+}
+
 static bool ggml_is_power_of_2(int n) {
     return (n & (n - 1)) == 0;
 }
@@ -92,6 +129,7 @@ llama_kv_cache::llama_kv_cache(
     // follows the source allocation: a fitted target can be smaller than the
     // draft default and oversized views would overflow the source tensors
     if (other) {
+        other->invalidate_quest();
         const uint32_t size_other = other->get_size();
         if (kv_size != size_other) {
             LLAMA_LOG_WARN("%s: kv_size = %u overridden to %u to match the shared source cache\n", __func__, kv_size, size_other);
@@ -100,6 +138,16 @@ llama_kv_cache::llama_kv_cache(
     }
 
     const uint32_t n_layer = hparams.n_layer_all;
+    bool quest = model.arch == LLM_ARCH_INKLING2_LOOP && n_seq_max == 1 && !n_swa && !other &&
+            !v_trans && offload && kv_size % 16 == 0 && hparams.n_relative_extent == 1024 &&
+            (type_k == GGML_TYPE_Q8_0 || type_k == GGML_TYPE_F16) &&
+            (type_v == GGML_TYPE_Q8_0 || type_v == GGML_TYPE_F16) &&
+            inkling_sparse().width/16 >= 69 && kv_size >= (uint32_t)inkling_sparse().min_fill &&
+            kv_size > (uint32_t)inkling_sparse().width;
+    for (uint32_t il = 0; quest && il < n_layer; ++il) {
+        quest = hparams.has_kv(il);
+    }
+
 
     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
     struct ggml_backend_buft_comparator {
@@ -114,7 +162,7 @@ llama_kv_cache::llama_kv_cache(
         auto it = ctx_map.find(buft);
         if (it == ctx_map.end()) {
             ggml_init_params params = {
-                /*.mem_size   =*/ size_t(2u*(1 + n_stream)*n_layer*ggml_tensor_overhead()),
+                /*.mem_size   =*/ size_t((2u*(1 + n_stream) + quest)*n_layer*ggml_tensor_overhead()),
                 /*.mem_buffer =*/ NULL,
                 /*.no_alloc   =*/ true,
             };
@@ -247,6 +295,15 @@ llama_kv_cache::llama_kv_cache(
         map_layer_ids[il] = layers.size();
 
         layers.push_back({ il, k, v, model.layers[il].k_cache_s, model.layers[il].v_cache_s, k_stream, v_stream, });
+        if (quest && !hparams.is_swa(il) && hparams.n_head(il) == 24 && hparams.n_head_kv(il) == 8 &&
+                hparams.n_embd_head_k(il) == 128 && hparams.n_embd_head_v(il) == 128 &&
+                strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(model.dev_layer(il))), "Vulkan") == 0) {
+            const int words = inkling_sparse().f16 ? 128 : 65;
+            auto * index = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, words, 8, 1 + kv_size/16);
+            ggml_format_name(index, "cache_quest_l%d", il);
+            layers.back().quest_index = index;
+            quest_width = inkling_sparse().width;
+        }
     }
 
     if (reuse) {
@@ -421,7 +478,23 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
     }
 }
 
+void llama_kv_cache::invalidate_quest() {
+    if (!quest_width) {
+        return;
+    }
+    quest_prefix = 0;
+    if (++quest_generation == 0) {
+        for (const auto & layer : layers) {
+            if (layer.quest_index) {
+                ggml_backend_tensor_memset(layer.quest_index, 0, 0, layer.quest_index->nb[2]);
+            }
+        }
+        quest_generation = 1;
+    }
+}
+
 void llama_kv_cache::clear(bool data) {
+    invalidate_quest();
     for (uint32_t s = 0; s < n_stream; ++s) {
         v_cells[s].reset();
         v_heads[s] = 0;
@@ -435,6 +508,7 @@ void llama_kv_cache::clear(bool data) {
 }
 
 bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    invalidate_quest();
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return true;
@@ -492,6 +566,7 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
 }
 
 void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
+    invalidate_quest();
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -584,6 +659,7 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
 }
 
 void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
+    invalidate_quest();
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -611,6 +687,7 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
 }
 
 void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
+    invalidate_quest();
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -661,6 +738,7 @@ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, ll
 }
 
 void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
+    invalidate_quest();
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -854,6 +932,9 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
         return true;
     }
 
+    if (do_shift || !sc_info.empty()) {
+        invalidate_quest();
+    }
     bool updated = false;
 
     auto * sched = lctx->get_sched();
@@ -1153,6 +1234,9 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
             auto & cells = v_cells[sinfo.strm[s]];
 
             const auto idx = sinfo.idxs[s][ii];
+            if (quest_width && idx < quest_prefix) {
+                invalidate_quest();
+            }
 
             if (!cells.is_empty(idx)) {
                 assert(cells.seq_count(idx) == 1);
@@ -2472,6 +2556,7 @@ void llama_kv_cache::state_read_sinfo(
   llama_state_seq_flags   flags,
       slot_info_vec_t *   sinfos_out,
 const slot_info_vec_t *   sinfos_in) {
+    invalidate_quest();
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -3211,6 +3296,48 @@ const llama_ubatch & llama_kv_cache_context::get_ubatch() const {
 
 uint32_t llama_kv_cache_context::get_n_kv() const {
     return n_kv;
+}
+
+ggml_tensor * llama_kv_cache::get_quest_index(int32_t il) const {
+    return layers[map_layer_ids.at(il)].quest_index;
+}
+
+bool llama_kv_cache::quest_contiguous(const llama_ubatch & ubatch) const {
+    if (v_cells_impl.use_count() != 1) {
+        return false;
+    }
+    const llama_seq_id seq = ubatch.seq_id[0][0];
+    const auto & cells = get_cells(seq);
+    const uint32_t fill = cells.get_used();
+    if (!fill || fill != cells.used_max_p1() || fill != cells.seq_pos_get(seq).size() ||
+            cells.get_has_shift() || ubatch.pos[0] != (llama_pos)(fill - 1)) {
+        return false;
+    }
+    if (quest_seq != seq) {
+        quest_prefix = 0;
+        quest_seq = seq;
+    }
+    while (quest_prefix < fill && cells.pos_get(quest_prefix) == (llama_pos)quest_prefix &&
+            cells.seq_has(quest_prefix, seq) && cells.seq_count(quest_prefix) == 1) {
+        ++quest_prefix;
+    }
+    return quest_prefix == fill;
+}
+
+int32_t llama_kv_cache_context::get_quest_blocks(const llama_ubatch & ubatch) const {
+    const int32_t width = kv->get_quest_width();
+    if (!width || ubatch.n_tokens != 1 || ubatch.n_seqs_unq != 1 || n_kv % 16 || n_kv < 4096) {
+        return 0;
+    }
+    if (ubatches.empty()) {
+        return n_kv > width && n_kv >= inkling_sparse().min_fill ? width/16 : 0;
+    }
+    if (!ubatch.pos || ubatch.is_pos_2d() || !ubatch.n_seq_id || ubatch.n_seq_id[0] != 1 ||
+            !ubatch.seq_id || !ubatch.seq_id[0] || ubatch.seq_id[0][0] < 0 || ubatch.seq_id[0][0] >= LLAMA_MAX_SEQ ||
+            ubatch.pos[0] < inkling_sparse().min_fill - 1 || ubatch.pos[0] < width || ubatch.pos[0] >= n_kv) {
+        return 0;
+    }
+    return kv->quest_contiguous(ubatch) ? width/16 : 0;
 }
 
 uint32_t llama_kv_cache_context::get_size() const {

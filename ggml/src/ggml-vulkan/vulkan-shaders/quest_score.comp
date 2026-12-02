@@ -1,0 +1,42 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 64) in;
+layout(binding = 0) readonly buffer Query { vec2 q[]; };
+layout(binding = 1) readonly buffer Index { uint index[]; };
+layout(binding = 2) readonly buffer State { int fill; uint generation; };
+layout(binding = 3) writeonly buffer Scores { float scores[]; };
+layout(push_constant) uniform Params { uint blocks; uint heads; uint words; int extent; } p;
+
+void main() {
+    uint b = gl_WorkGroupID.x, head = gl_WorkGroupID.y;
+    uint lane = gl_LocalInvocationIndex;
+    float score = -3.402823466e38;
+    if (int(16*b) < fill) {
+        if (b < 4 || int(16*b + 15) >= fill - p.extent) {
+            score = 3.402823466e38;
+        } else {
+            uint record = ((b + 1)*p.heads + head)*p.words;
+            vec2 lo, hi;
+            if (p.words == 65) {
+                int pair = int(index[record + lane]);
+                float scale = uintBitsToFloat(index[record + 64]);
+                lo = scale*vec2(bitfieldExtract(pair, 0, 8), bitfieldExtract(pair, 16, 8));
+                hi = scale*vec2(bitfieldExtract(pair, 8, 8), bitfieldExtract(pair, 24, 8));
+            } else {
+                vec2 a = unpackHalf2x16(index[record + 2*lane]);
+                vec2 bnd = unpackHalf2x16(index[record + 2*lane + 1]);
+                lo = vec2(a.x, bnd.x);
+                hi = vec2(a.y, bnd.y);
+            }
+            for (uint g = 0; g < 3; ++g) {
+                vec2 x = q[(3*head + g)*64 + lane];
+                vec2 s = max(x*lo, x*hi);
+                score = max(score, subgroupAdd(s.x + s.y));
+            }
+        }
+    }
+    if (lane == 0) {
+        scores[head*p.blocks + b] = score;
+    }
+}

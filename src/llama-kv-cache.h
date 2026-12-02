@@ -193,6 +193,10 @@ public:
     //
 
     uint32_t get_n_kv(const slot_info & sinfo) const;
+    ggml_tensor * get_quest_index(int32_t il) const;
+    int32_t get_quest_width() const { return quest_width; }
+    uint32_t get_quest_generation() const { return quest_generation; }
+    bool quest_contiguous(const llama_ubatch & ubatch) const;
 
     // active cell count when position p lives in physical cell p; 0 for any non-contiguous layout
     // with kv_rot, also a full ring of one position run: *kv_rot is then the cell of its oldest position (else 0)
@@ -289,7 +293,14 @@ private:
 
         ggml_tensor * k_rot = nullptr;
         ggml_tensor * v_rot = nullptr;
+        ggml_tensor * quest_index = nullptr;
     };
+
+    int32_t quest_width = 0;
+    uint32_t quest_generation = 1;
+    mutable uint32_t quest_prefix = 0;
+    mutable llama_seq_id quest_seq = -1;
+    void invalidate_quest();
 
     bool v_trans = true;  // the value tensor is transposed
 
@@ -425,6 +436,10 @@ public:
     //
 
     uint32_t get_n_kv() const;
+    ggml_tensor * get_quest_index(int32_t il) const { return kv->get_quest_index(il); }
+    int32_t get_quest_width() const { return kv->get_quest_width(); }
+    uint32_t get_quest_generation() const { return kv->get_quest_generation(); }
+    int32_t get_quest_blocks(const llama_ubatch & ubatch) const;
     uint32_t get_n_kv_pos_contiguous(uint32_t * kv_rot = nullptr) const;
     uint32_t get_n_kv_rows() const;
     uint32_t get_size() const;

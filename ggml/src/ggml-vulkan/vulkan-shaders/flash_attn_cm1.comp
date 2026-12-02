@@ -121,6 +121,24 @@ O_TYPEV4 pvsh_load(const uint32_t i) {
 }
 #endif
 
+// In block decode p.KV counts selected cells. Binding 6 holds one list per KV head.
+const bool BLOCK_LIST = (Flags & 8192u) != 0;
+bool cm1_kv_index(uint lin, out uint col) {
+    if (BLOCK_LIST) {
+        col = 0;
+        if (lin >= KV) {
+            return false;
+        }
+        uint block = data_mask_opt[ik2*(KV/16) + lin/16];
+        if (block >= uint(data_sparse.length())/16) {
+            return false;
+        }
+        col = 16*block + lin%16;
+        return true;
+    }
+    return fa_kv_index(lin, col);
+}
+
 void main() {
 #ifdef NEEDS_INIT_IQ_SHMEM
     if (fa_type_needs_shmem(FaTypeK) || fa_type_needs_shmem(FaTypeV)) {
@@ -284,7 +302,7 @@ void main() {
                     uint32_t r = (idx + tid) % (Br / 4);
                     if (idx + tid < Bc * Br / 4 || idx + gl_WorkGroupSize.x <= Bc * Br / 4) {
                         uint32_t kcol;
-                        bool kv_active = fa_kv_index(j * Bc + c, kcol);
+                        bool kv_active = cm1_kv_index(j * Bc + c, kcol);
                         if (kv_active) {
                             f16vec4 m;
                             if ((Flags & 256u) != 0) {
@@ -297,7 +315,7 @@ void main() {
                                         max_mask = max(max_mask, float(m[h]));
                                     }
                                 }
-                            } else if (USE_SPARSE) {
+                            } else if (USE_SPARSE || BLOCK_LIST) {
                                 // sparse is gqa-gated (m_stride == 0): all four rows share the value
                                 FLOAT_TYPE mv = FLOAT_TYPE(data_m[m_offset + kcol]);
                                 m = f16vec4(mv);
@@ -330,8 +348,8 @@ void main() {
                                 m = f16vec4(0.0);
                             }
                             mask_cache[idx / WorkGroupSize] = m;
-                        } else if (USE_SPARSE) {
-                            mask_cache[idx / WorkGroupSize] = f16vec4(NEG_FLT16_MAX);
+                        } else if (USE_SPARSE || BLOCK_LIST) {
+                            mask_cache[idx / WorkGroupSize] = f16vec4(BLOCK_LIST ? -1.0/0.0 : NEG_FLT16_MAX);
                         }
                     }
                 }
@@ -358,7 +376,7 @@ void main() {
                 if (idx + gl_WorkGroupSize.x <= Bc * HSK_pad / 4 || c < Bc) {
                     FLOAT_TYPEV4 K_Tf = FLOAT_TYPEV4(0);
                     uint32_t kcol;
-                    bool kv_active = fa_kv_index(j * Bc + c, kcol);
+                    bool kv_active = cm1_kv_index(j * Bc + c, kcol);
                     if (kv_active && (HSK == HSK_pad || d < HSK / 4)) {
 #if !defined(BFLOAT16)
                         if (USE_DECODE_K) {
@@ -396,7 +414,7 @@ void main() {
             if (SHMEM_STAGING == 0) {
             // For quants we always need to dequant into kvsh; for f16/bf16 we can load
             // directly from global memory when alignment / bounds allow it.
-            const bool stage_k = USE_DECODE_K || KV_bounds_check || USE_SPARSE || d * 16 + 16 > HSK;
+            const bool stage_k = USE_DECODE_K || KV_bounds_check || USE_SPARSE || BLOCK_LIST || d * 16 + 16 > HSK;
             if (stage_k) {
                 barrier();
                 [[unroll]] for (uint32_t idx = 0; idx < Bc * MatBr / 4; idx += gl_WorkGroupSize.x) {
@@ -405,7 +423,7 @@ void main() {
                     if (idx + tid < Bc * MatBr / 4) {
                         FLOAT_TYPEV4 K_Tf = FLOAT_TYPEV4(0);
                         uint32_t kcol;
-                        bool kv_active = fa_kv_index(j * Bc + row, kcol);
+                        bool kv_active = cm1_kv_index(j * Bc + row, kcol);
                         if (kv_active && (HSK == HSK_pad || d * 16 + col_vec * 4 < HSK)) {
 #if !defined(BFLOAT16)
                             if (USE_DECODE_K) {
@@ -501,9 +519,10 @@ void main() {
                         const uint32_t col = j * Bc + c;
                         const uint32_t row = i * Br + r * 4;
                         if (indexed_rel) {
-                            // Binding 7 supplies the per-column relative index instead of a sparse K/V list.
-                            if (row < N) {
-                                const uint32_t dist = uint32_t(data_sparse[col]);
+                            uint physical = col;
+                            bool valid = !BLOCK_LIST || cm1_kv_index(col, physical);
+                            if (valid && row < N) {
+                                const uint32_t dist = uint32_t(data_sparse[physical]);
                                 if (dist < RelExtent) {
                                     ACC_TYPEV4 bias = ACC_TYPEV4(0.0);
                                     [[unroll]] for (uint32_t h = 0; h < 4; ++h) {
@@ -596,7 +615,7 @@ void main() {
                 if (idx + gl_WorkGroupSize.x <= Bc * HSV_pad / 4 || c < Bc) {
                     FLOAT_TYPEV4 V_Tf = FLOAT_TYPEV4(0);
                     uint32_t v_row;
-                    bool kv_active = fa_kv_index(j * Bc + c, v_row);
+                    bool kv_active = cm1_kv_index(j * Bc + c, v_row);
                     if (kv_active && (HSV == HSV_pad || d < HSV / 4)) {
 #if !defined(BFLOAT16)
                         if (USE_DECODE_V) {
@@ -638,7 +657,7 @@ void main() {
             if (SHMEM_STAGING == 0) {
             // For quants we always preload via kvsh. For f16/bf16 we only preload when
             // alignment / bounds force it (otherwise we coopMatLoad direct from data_vv4).
-            const bool stage_v = USE_DECODE_V || KV_bounds_check || USE_SPARSE;
+            const bool stage_v = USE_DECODE_V || KV_bounds_check || USE_SPARSE || BLOCK_LIST;
             if (stage_v) {
                 [[unroll]] for (uint32_t i = 0; i < v_loads_per_thread; ++i) {
                     const uint idx = i * gl_WorkGroupSize.x + tid;
@@ -646,14 +665,14 @@ void main() {
                     const uint col = idx % v_cols;
 
                     uint32_t v_row;
-                    bool kv_active = fa_kv_index(j * Bc + row, v_row);
+                    bool kv_active = cm1_kv_index(j * Bc + row, v_row);
                     const uint v_col = hsv_tile * MatBc * row_split + col * 4;
 
                     const uint coord = v_row * v_stride * BLOCK_SIZE_V + v_col;
                     const uint ib = coord / BLOCK_SIZE_V;
                     const uint iqs = coord % BLOCK_SIZE_V;
 
-                    if (USE_SPARSE ? (kv_active && v_col < HSV) : (!KV_bounds_check || (v_row < KV && v_col < HSV))) {
+                    if ((USE_SPARSE || BLOCK_LIST) ? (kv_active && v_col < HSV) : (!KV_bounds_check || (v_row < KV && v_col < HSV))) {
 #if !defined(BFLOAT16)
                         if (USE_DECODE_V) {
                             kvsh[row * vsh_stride + col] = dequantize4(ib, iqs, v_offset, BINDING_IDX_V);
@@ -675,7 +694,7 @@ void main() {
             if (hsv_offset < HSV_pad) {
                 [[unroll]] for (uint32_t bc_chunk = 0; bc_chunk < Bc / MatBc; ++bc_chunk) {
                     if (SHMEM_STAGING == 0) {
-                    if (!USE_DECODE_V && !KV_bounds_check && !USE_SPARSE) {
+                    if (!USE_DECODE_V && !KV_bounds_check && !USE_SPARSE && !BLOCK_LIST) {
                         // F16/BF16 values can be loaded directly from global memory
                         const uint v_tile_row = j * Bc + bc_chunk * MatBc;
                         const uint v_tile_offset = v_offset / 4 + v_tile_row * v_stride / 4 + hsv_offset / 4;

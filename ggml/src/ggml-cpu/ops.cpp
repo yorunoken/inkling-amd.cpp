@@ -9215,7 +9215,13 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         // loop over n_kv and n_head_kv
         // ref: https://arxiv.org/pdf/2112.05682.pdf
 
-        for (int64_t ic = ic_start; ic < ic_end; ++ic) {
+        const ggml_tensor * blocks = dst->src[9];
+        const int32_t * picks = blocks ? (const int32_t *) blocks->data + ik2*blocks->ne[0] : nullptr;
+        for (int64_t i = ic_start; i < ic_end; ++i) {
+            const int64_t ic = picks ? (int64_t) picks[i/16]*16 + i%16 : i;
+            if (picks && (ic < 0 || ic >= nek1)) {
+                continue;
+            }
             const float mv = mp ? slope*GGML_CPU_FP16_TO_FP32(mp[ic]) : 0.0f;
             if (mv == -INFINITY) {
                 continue;
@@ -9746,10 +9752,10 @@ static void ggml_compute_forward_flash_attn_ext_f16(
 
     // with kv_rows the loops run over the mask columns, the split KV path does not support it
     const ggml_tensor * kv_rows = dst->src[5];
-    const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : nek1;
+    const int64_t n_kv_cols = dst->src[9] ? dst->src[9]->ne[0]*16 : kv_rows ? kv_rows->ne[0] : nek1;
 
     const bool kv_is_f32_or_f16 = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16);
-    const bool use_split_kv_path = !use_ref && !kv_rows && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
+    const bool use_split_kv_path = !use_ref && !dst->src[9] && !kv_rows && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
 
     if (use_split_kv_path) {
         const int64_t chunk_size = (nek1 + nth - 1) / nth;
@@ -11911,6 +11917,116 @@ void ggml_compute_forward_dsv4_hc_post(
             {
                 GGML_ABORT("fatal error");
             }
+    }
+}
+
+static ggml_fp16_t quest_half_bound(float x, bool upper) {
+    ggml_fp16_t bits = ggml_fp32_to_fp16(x);
+    const float value = ggml_fp16_to_fp32(bits);
+    if (upper ? value < x : value > x) {
+        bits += (upper == (x > 0)) ? 1 : -1;
+    }
+    return bits;
+}
+
+void ggml_compute_forward_quest_seal(const ggml_compute_params * params, ggml_tensor * dst) {
+    const auto * k = dst->src[0];
+    const auto * state = (const int32_t *) dst->src[2]->data;
+    const int end = std::clamp<int64_t>(state[0], 0, k->ne[2])/16;
+    const int words = dst->ne[0];
+    const int heads = dst->ne[1];
+    auto * index = (uint32_t *) dst->data;
+
+    for (int task = params->ith; task < 32*heads; task += params->nth) {
+        const int h = task/32;
+        const int shard = task%32;
+        uint32_t * cursor = index + h*words + 2*shard;
+        const uint32_t count = (end + 31 - shard)/32;
+        const int first = cursor[0] == (uint32_t) state[1] ? std::min(cursor[1], count) : 0;
+        for (int b = shard + 32*first; b < end; b += 32) {
+            float lo[128], hi[128], row[128];
+            for (int i = 0; i < 16; ++i) {
+                const char * src = (const char *) k->data + (16*b + i)*k->nb[2] + h*k->nb[1];
+                ggml_get_type_traits(k->type)->to_float(src, row, 128);
+                for (int d = 0; d < 128; ++d) {
+                    lo[d] = i ? std::min(lo[d], row[d]) : row[d];
+                    hi[d] = i ? std::max(hi[d], row[d]) : row[d];
+                }
+            }
+
+            uint32_t * record = index + ((b + 1)*heads + h)*words;
+            if (words == 128) {
+                for (int d = 0; d < 128; ++d) {
+                    record[d] = quest_half_bound(lo[d], false) | ((uint32_t) quest_half_bound(hi[d], true) << 16);
+                }
+            } else {
+                float peak = 0.0f;
+                for (int d = 0; d < 128; ++d) {
+                    peak = std::max({peak, -lo[d], hi[d]});
+                }
+                // Leave one integer step for outward rounding.
+                const float scale = peak > 0 ? peak*(1.0f/126.0f) : 1.0f;
+                memcpy(record + 64, &scale, sizeof(scale));
+                for (int d = 0; d < 128; d += 2) {
+                    uint32_t packed = 0;
+                    for (int j = 0; j < 2; ++j) {
+                        int l = (int) floorf(lo[d+j]/scale);
+                        int u = (int) ceilf(hi[d+j]/scale);
+                        l -= l*scale > lo[d+j];
+                        u += u*scale < hi[d+j];
+                        l += (l+1)*scale <= lo[d+j];
+                        u -= (u-1)*scale >= hi[d+j];
+                        packed |= ((uint32_t)(uint8_t)l | ((uint32_t)(uint8_t)u << 8)) << (16*j);
+                    }
+                    record[d/2] = packed;
+                }
+            }
+        }
+        cursor[0] = state[1];
+        cursor[1] = count;
+    }
+}
+
+void ggml_compute_forward_quest_score(const ggml_compute_params * params, ggml_tensor * dst) {
+    const auto * index = dst->src[1];
+    const int words = index->ne[0];
+    const int heads = index->ne[1];
+    const int blocks = dst->ne[0];
+    const int fill = std::clamp(*(const int32_t *) dst->src[2]->data, 0, 16*blocks);
+    const int extent = ggml_get_op_params_i32(dst, 0);
+    const auto * q = (const float *) dst->src[0]->data;
+    for (int i = params->ith; i < heads*blocks; i += params->nth) {
+        const int b = i%blocks, h = i/blocks;
+        float score = -FLT_MAX;
+        if (16*b < fill) {
+            if (b < 4 || 16*b + 15 >= fill - extent) {
+                score = FLT_MAX;
+            } else {
+                const uint32_t * r = (const uint32_t *) index->data + ((b + 1)*heads + h)*words;
+                float sums[3] = {};
+                float scale = 1.0f;
+                if (words == 65) {
+                    memcpy(&scale, r + 64, sizeof(scale));
+                }
+                for (int d = 0; d < 128; ++d) {
+                    float lo, hi;
+                    if (words == 65) {
+                        uint32_t pair = r[d/2] >> (16*(d%2));
+                        lo = (int8_t)pair*scale;
+                        hi = (int8_t)(pair >> 8)*scale;
+                    } else {
+                        lo = ggml_fp16_to_fp32((ggml_fp16_t)r[d]);
+                        hi = ggml_fp16_to_fp32((ggml_fp16_t)(r[d] >> 16));
+                    }
+                    for (int g = 0; g < 3; ++g) {
+                        float x = q[(3*h + g)*128 + d];
+                        sums[g] += x*(x >= 0 ? hi : lo);
+                    }
+                }
+                score = std::max({sums[0], sums[1], sums[2]});
+            }
+        }
+        ((float *) dst->data)[i] = score;
     }
 }
 

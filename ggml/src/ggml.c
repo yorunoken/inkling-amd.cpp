@@ -1151,9 +1151,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SLEEP",
 
     "SIGMOID_BACK",
+    "QUEST_SEAL",
+    "QUEST_SCORE",
 };
 
-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1269,9 +1271,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sleep(x)",
 
     "sigmoid_back(x)",
+    "quest_seal(k,index,state)",
+    "quest_score(q,index,state)",
 };
 
-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -5695,6 +5699,48 @@ void ggml_flash_attn_ext_banded_set_rel_pos(
     GGML_ASSERT(rel_pos->ne[0] == a->src[1]->ne[1]);
 
     a->src[7] = rel_pos;
+}
+
+void ggml_flash_attn_ext_banded_set_blocks(struct ggml_tensor * a, struct ggml_tensor * blocks) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT_BANDED && a->src[7] && a->src[3] && !a->src[8]);
+    GGML_ASSERT(blocks->type == GGML_TYPE_I32 && ggml_is_contiguous(blocks) && ggml_is_matrix(blocks));
+    GGML_ASSERT(blocks->ne[1] == a->src[1]->ne[2] && blocks->ne[0] <= a->src[1]->ne[1]/16);
+    a->src[9] = blocks;
+}
+
+static void ggml_quest_check(const struct ggml_tensor * index, const struct ggml_tensor * state) {
+    GGML_ASSERT(index->type == GGML_TYPE_I32 && ggml_is_contiguous(index) && index->ne[3] == 1);
+    GGML_ASSERT((index->ne[0] == 65 || index->ne[0] == 128) && index->ne[2] > 1);
+    GGML_ASSERT(state->type == GGML_TYPE_I32 && ggml_is_contiguous(state) && ggml_nelements(state) == 2);
+}
+
+struct ggml_tensor * ggml_quest_seal(struct ggml_context * ctx, struct ggml_tensor * k,
+        struct ggml_tensor * index, struct ggml_tensor * state) {
+    ggml_quest_check(index, state);
+    GGML_ASSERT(k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_F16);
+    GGML_ASSERT(k->ne[0] == 128 && k->ne[1] == index->ne[1] && k->ne[3] == 1 && ggml_is_contiguous(k));
+    GGML_ASSERT(k->ne[2] % 16 == 0 && k->ne[2]/16 < index->ne[2]);
+    struct ggml_tensor * res = ggml_view_tensor(ctx, index);
+    res->op = GGML_OP_QUEST_SEAL;
+    res->src[0] = k;
+    res->src[1] = index;
+    res->src[2] = state;
+    return res;
+}
+
+struct ggml_tensor * ggml_quest_score(struct ggml_context * ctx, struct ggml_tensor * q,
+        struct ggml_tensor * index, struct ggml_tensor * state, int32_t n_blocks, int32_t extent) {
+    ggml_quest_check(index, state);
+    GGML_ASSERT(q->type == GGML_TYPE_F32 && ggml_is_contiguous(q) && ggml_is_matrix(q));
+    GGML_ASSERT(q->ne[0] == 128 && q->ne[1] == 3*index->ne[1]);
+    GGML_ASSERT(n_blocks > 0 && n_blocks < index->ne[2] && extent > 0);
+    struct ggml_tensor * res = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_blocks, index->ne[1]);
+    res->op = GGML_OP_QUEST_SCORE;
+    res->src[0] = q;
+    res->src[1] = index;
+    res->src[2] = state;
+    ggml_set_op_params_i32(res, 0, extent);
+    return res;
 }
 
 void ggml_flash_attn_ext_set_n_kv_max(

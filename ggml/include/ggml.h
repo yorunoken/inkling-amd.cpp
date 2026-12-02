@@ -451,6 +451,8 @@ extern "C" {
         GGML_OP_SLEEP,
 
         GGML_OP_SIGMOID_BACK,
+        GGML_OP_QUEST_SEAL,
+        GGML_OP_QUEST_SCORE,
 
         GGML_OP_COUNT,
     };
@@ -2359,6 +2361,18 @@ extern "C" {
     GGML_API void ggml_flash_attn_ext_banded_set_rel_pos(
             struct ggml_tensor * a,
             struct ggml_tensor * rel_pos);
+
+    // Physical 16-cell block indices [n_keep, n_head_kv] for indexed banded decode.
+    GGML_API void ggml_flash_attn_ext_banded_set_blocks(struct ggml_tensor * a, struct ggml_tensor * blocks);
+
+    // K [128, heads, cells]. Packed I32 index [65 (i8) or 128 (f16), heads, 1 + capacity/16].
+    // The first record holds per-shard seal cursors. State = [visible cells, cache generation].
+    GGML_API struct ggml_tensor * ggml_quest_seal(struct ggml_context * ctx, struct ggml_tensor * k,
+            struct ggml_tensor * index, struct ggml_tensor * state);
+
+    // Q [128, 3*heads]. Output [n_blocks, heads] includes forced sink and local blocks.
+    GGML_API struct ggml_tensor * ggml_quest_score(struct ggml_context * ctx, struct ggml_tensor * q,
+            struct ggml_tensor * index, struct ggml_tensor * state, int32_t n_blocks, int32_t extent);
 
     GGML_API void ggml_flash_attn_ext_set_n_kv_max(
             struct ggml_tensor * a,

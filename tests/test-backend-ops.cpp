@@ -10474,6 +10474,126 @@ struct test_flash_attn_ext_banded_sinks : public test_flash_attn_ext_banded {
     }
 };
 
+struct test_quest : public test_case {
+    static constexpr int heads = 2, blocks = 80, fill = 16*76 + 3;
+    ggml_type k_type;
+    int words;
+    bool score;
+
+    test_quest(ggml_type k_type, int words, bool score) : k_type(k_type), words(words), score(score) {}
+
+    std::string vars() override { return VARS_TO_STR2(k_type, words); }
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * k = ggml_new_tensor_3d(ctx, k_type, 128, heads, 16*blocks);
+        auto * index = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, words, heads, blocks + 1);
+        auto * state = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 2);
+        ggml_set_name(k, "keys");
+        ggml_set_name(index, "index");
+        ggml_set_name(state, "state");
+        auto * sealed = ggml_quest_seal(ctx, k, index, state);
+        if (!score) {
+            return sealed;
+        }
+        auto * q = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 128, 3*heads);
+        ggml_set_name(q, "query");
+        return ggml_quest_score(ctx, q, sealed, state, blocks, 1024);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        auto * keys = ggml_get_tensor(ctx, "keys");
+        std::vector<float> data(ggml_nelements(keys));
+        for (int i = 0; i < 16*blocks; ++i) {
+            for (int h = 0; h < heads; ++h) {
+                const float peak = float(1 + i/16 + h);
+                for (int d = 0; d < 128; ++d) {
+                    data[(i*heads + h)*128 + d] = (1 + d%4)*0.25f*(i%16 == 0 ? peak : -0.5f*peak);
+                }
+            }
+        }
+        std::vector<uint8_t> stored(ggml_nbytes(keys));
+        ggml_quantize_chunk(k_type, data.data(), stored.data(), 0, 16*blocks*heads, 128, nullptr);
+        ggml_backend_tensor_set(keys, stored.data(), 0, stored.size());
+        auto * index = ggml_get_tensor(ctx, "index");
+        // Generation 1 holds stale bounds and cursors past the current tail.
+        std::vector<uint32_t> stale(ggml_nelements(index), 0);
+        for (int h = 0; h < heads; ++h) {
+            for (int shard = 0; shard < 32; ++shard) {
+                stale[h*words + 2*shard] = 1;
+                stale[h*words + 2*shard + 1] = 3;
+            }
+        }
+        ggml_backend_tensor_set(index, stale.data(), 0, ggml_nbytes(index));
+        const int32_t state[] = { fill, 2 };
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "state"), state, 0, sizeof(state));
+        if (score) {
+            std::vector<float> q(128*3*heads);
+            for (int h = 0; h < heads; ++h) {
+                for (int g = 0; g < 3; ++g) {
+                    // The winning query is different in the two KV heads.
+                    for (int d = 0; d < 128; ++d) {
+                        q[(h*3+g)*128+d] = (d%2 ? -1 : 1)*(1 + (g + h)%3);
+                    }
+                }
+            }
+            ggml_backend_tensor_set(ggml_get_tensor(ctx, "query"), q.data(), 0, q.size()*sizeof(float));
+        }
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        if (!score || n != blocks*heads) {
+            return std::equal(a, a + n, b) ? 0 : 1;
+        }
+        for (int h = 0; h < heads; ++h) {
+            for (int i = 0; i < blocks; ++i) {
+                const float x = a[h*blocks+i], y = b[h*blocks+i];
+                if (16*i >= fill || i < 4 || 16*i + 15 >= fill - 1024) {
+                    if (x != y || x != (16*i >= fill ? -FLT_MAX : FLT_MAX)) {
+                        return 1;
+                    }
+                } else {
+                    const float expected = 32*1.75f*3*float(1 + i + h);
+                    if (fabsf(x - y) > expected*1e-5f || fabsf(x - expected) > expected*0.025f) {
+                        return 1;
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+};
+
+struct test_flash_attn_quest : test_flash_attn_ext_banded_sinks {
+    test_flash_attn_quest(ggml_type type)
+        : test_flash_attn_ext_banded_sinks(128, 6, 2, 1, 4096, 1024, 1, type, GGML_TYPE_F32, 1, false, 0, true) {}
+
+    std::string vars() override { return test_flash_attn_ext_banded_sinks::vars() + ",quest=1"; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * out = test_flash_attn_ext_banded_sinks::build_graph(ctx);
+        auto * picks = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 73, n_head_kv);
+        ggml_set_name(picks, "picks");
+        ggml_flash_attn_ext_banded_set_blocks(out, picks);
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext_banded_sinks::initialize_tensors(ctx);
+        auto * picks = ggml_get_tensor(ctx, "picks");
+        std::vector<int32_t> ids(ggml_nelements(picks));
+        for (int h = 0; h < n_head_kv; ++h) {
+            for (int i = 0; i < picks->ne[0]; ++i) {
+                ids[h*picks->ne[0]+i] = (255 - 13*i + 256*4 + 9*h)%256;
+            }
+        }
+        ggml_backend_tensor_set(picks, ids.data(), 0, ids.size()*sizeof(int32_t));
+        std::vector<ggml_fp16_t> mask(n_kv, ggml_fp32_to_fp16(0));
+        std::fill(mask.end() - 7, mask.end(), ggml_fp32_to_fp16(-INFINITY));
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "m"), mask.data(), 0, mask.size()*sizeof(mask[0]));
+    }
+};
+
 // large Q values, so the online softmax has to rescale the partial results
 struct test_flash_attn_ext_large_logits : public test_flash_attn_ext {
     static constexpr int q_range = 20;
@@ -12165,6 +12285,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, false, true));
     test_cases.emplace_back(new test_dsv4_hc_post(4096, 1));             // DeepSeek-V4-Flash decode
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 1, true, true)); // Qwen4-Exp decode
+
+    for (auto type : { GGML_TYPE_Q8_0, GGML_TYPE_F16 }) {
+        test_cases.emplace_back(new test_flash_attn_quest(type));
+        for (int words : {65, 128}) {
+            test_cases.emplace_back(new test_quest(type, words, false));
+            test_cases.emplace_back(new test_quest(type, words, true));
+        }
+    }
 
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         // blocks with extra cells and scores (k-pool)
